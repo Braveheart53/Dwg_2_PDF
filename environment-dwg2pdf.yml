@@ -47,4 +47,4 @@ dependencies:
       # pywin32 is NOT required for accoreconsole, which is driven as a
       # subprocess. It IS required for the acad-com backend (the full
       # AutoCAD over COM, window hidden), which is Windows-only:
-      # - pywin32
+      - pywin32
