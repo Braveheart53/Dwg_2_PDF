@@ -1,0 +1,296 @@
+% dwg2pdf manual.  Build with:  python build_docs.py   (LuaLaTeX)
+\documentclass[11pt,letterpaper]{article}
+\usepackage{fontspec}
+\setmainfont{TeX Gyre Pagella}
+\setsansfont{TeX Gyre Heros}
+\setmonofont{DejaVu Sans Mono}[Scale=0.82]
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,booktabs,longtable,array,graphicx,xcolor,microtype,enumitem,caption}
+\usepackage{pgfplots}\pgfplotsset{compat=1.17}
+\usepackage[hidelinks,unicode]{hyperref}
+\usepackage[open,openlevel=1,numbered]{bookmark}
+\input{version}
+\hypersetup{pdftitle={dwg2pdf manual},pdfauthor={William W. Wallace},
+  pdfsubject={Batch conversion of AutoCAD drawings and images to PDF}}
+\definecolor{accent}{HTML}{2F6DA8}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcommand{\opt}[2]{\parbox[t]{\linewidth}{\raggedright\texttt{#1}\\\footnotesize #2\strut}}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\emergencystretch=2em
+\title{\textsf{\bfseries dwg2pdf}\\[4pt]\large Manual for version \toolversion}
+\author{William W. Wallace}
+\date{December 2026}
+\usepackage{titling}\setlength{\droptitle}{-4em}
+\begin{document}
+\maketitle
+\thispagestyle{empty}
+
+dwg2pdf turns folders of AutoCAD drawings (\cmd{.dwg}, \cmd{.dxf}) and images into searchable,
+bookmarked PDFs. It has a window and a command line that do the same work. It runs on Windows
+and Linux and needs no AutoCAD; if AutoCAD is installed, it is used only for drawings that nothing else
+can convert.
+
+{\small\setlength{\parskip}{-1.5pt}\tableofcontents}
+\clearpage
+
+\section{Getting started}
+\subsection{Installation}
+Unpack the release and create the Python environment with mamba:
+\begin{verbatim}
+mamba env create -f environment-dwg2pdf-py314.yml
+mamba activate dwg2pdf-py314
+python dwg2pdf_gui.py
+\end{verbatim}
+There is one file each for Python 3.12, 3.14 and 3.15. Use 3.14 or 3.12 if you convert scans: the better
+OCR engine has no build for 3.15 yet. The DWG decoder and the English OCR data are in the \cmd{vendor}
+folder, so nothing else has to be installed.
+
+\subsection{First conversion}
+\begin{enumerate}
+  \item \textbf{Add folder...} and choose a folder of drawings. The output folder is filled in for you.
+  \item Set \textbf{Convert at the same time} to about the number of processor cores.
+  \item Press \textbf{Convert}.
+\end{enumerate}
+On the command line:
+\begin{verbatim}
+python dwg2pdf.py DRAWINGS -o PDFS --images --workers 4
+\end{verbatim}
+The box at the bottom of the window always shows the command that does the same as the current settings.
+
+\section{The window}
+\begin{figure}[ht]\centering
+\includegraphics[width=0.80\linewidth]{figures/window_converting.png}
+\caption{Three files are being converted. Each has its own bar and Skip button.}\label{fig:run}
+\end{figure}
+
+\subsection{While it runs}
+\begin{description}[style=nextline]
+  \item[Converting now] One line per file: progress, current step, time, and \textbf{Skip}. Skip stops that
+    file at once; the others carry on.
+  \item[Results] One line per finished file: status, engine, page size, and anything worth knowing.
+  \item[Set aside] Files you skipped, and files that ran past the time limit. They are tried once more after
+    all the others, with four times the limit. \textbf{Try selected now} moves a file to the front, or
+    starts it again after the run. \textbf{Remove selected} drops it.
+  \item[Convert at the same time] can be changed during a run. All other settings are fixed until it ends.
+\end{description}
+
+\begin{figure}[ht]\centering
+\includegraphics[width=0.86\linewidth]{figures/window_set_aside.png}
+\caption{A skipped file waits on the Set aside tab.}
+\end{figure}
+
+\subsection{The next folder}
+\textbf{Start a new set} (Ctrl+N) clears files, filters, results and output folder, and keeps the options.
+The window also remembers folders and options between sessions, and file dialogs open where they were last
+used.
+
+\subsection{Files left over}
+Drawings that were never finished are listed in \cmd{dwg2pdf\_set\_aside.txt} in the output folder.
+\textbf{Add from list...}, or \cmd{-{}-from-list} on the command line, picks them up again.
+
+\section{What happens to a drawing}
+\begin{figure}[ht]\centering
+\includegraphics[width=\linewidth]{figures/engines.pdf}
+\caption{The way of a drawing through the engines. Editable copies: \cmd{figures/engines.vsdx} and
+\cmd{figures/engines.drawio}.}\label{fig:engines}
+\end{figure}
+
+\subsection{Engines}
+All files first go through the engines that need no AutoCAD. Only what is then still missing or incomplete
+goes to the AutoCAD core console, and only what that cannot do goes to the full AutoCAD, one drawing at a
+time.
+
+\begin{center}\small
+\begin{tabular}{@{}lp{0.68\linewidth}@{}}\toprule
+Engine & What it is\\\midrule
+\cmd{libredwg+ezdxf} & GNU LibreDWG decodes the DWG \cite{libredwg}, ezdxf draws it \cite{ezdxf}. Does almost everything.\\
+\cmd{ezdwg+ezdxf} & An independent DWG reader \cite{ezdwg}, for files LibreDWG refuses. It rebuilds R11/R12 drawings.\\
+\cmd{ezdxf} & For DXF files.\\
+\cmd{oda+ezdxf} & ODA File Converter, only when chosen by name. Its licence allows non-members non-commercial use only \cite{oda}.\\
+\cmd{accoreconsole} & AutoCAD without a window.\\
+\cmd{acad-com} & The full AutoCAD.\\
+\bottomrule\end{tabular}\end{center}
+
+\subsection{Status}
+\begin{center}\small
+\begin{tabular}{@{}lp{0.74\linewidth}@{}}\toprule
+Status & Meaning\\\midrule
+\cmd{ok} & The page is complete.\\
+\cmd{partial} & There is a page, but something is missing. The \emph{problems} column says what: a view that cannot be drawn, a drawing that stops before its end, polylines without points, a blank page.\\
+\cmd{skipped} & Already converted, and the PDF is newer than the drawing.\\
+\cmd{set-aside} & Skipped by you, or past the time limit, also on the second try.\\
+\cmd{failed} & No engine could convert it. The \emph{message} column has the reason of each.\\
+\bottomrule\end{tabular}\end{center}
+\cmd{manifest.csv} and \cmd{manifest.json} in the output folder hold one line per drawing.
+
+\subsection{One process per file}
+\begin{figure}[ht]\centering
+\includegraphics[width=\linewidth]{figures/processes.pdf}
+\caption{Every file is converted by a process of its own. Editable copies: \cmd{figures/processes.vsdx} and
+\cmd{figures/processes.drawio}.}\label{fig:processes}
+\end{figure}
+This is what lets Skip, Cancel and the time limit stop a file at any moment. An engine that hangs or
+crashes costs only that engine on that file. A worker writes into a folder of its own and moves the
+finished PDF into place in one step, so a half-written PDF never appears.
+
+\section{The page}
+\subsection{Which layout}
+\emph{Automatic} takes the sheet (paper space) when it shows the model through its views, or holds more
+than model space; otherwise model space. If a view on the sheet cannot be read, the model is added as a
+second PDF so that nothing is lost.
+
+\subsection{Page size}\label{sec:size}
+\emph{AUTO} compares the drawing's border with the standard ANSI, ARCH and ISO sheets. Let the border be
+$w \times h$ drawing units, one unit be $\mu$ millimetres, and the drawing scale be $1\!:\!S$. On paper the
+border measures $w\mu/S$ by $h\mu/S$, so its ratios to a sheet of $W \times H$ millimetres are
+\begin{equation}
+  r_w = \frac{w\,\mu}{S\,W}, \qquad r_h = \frac{h\,\mu}{S\,H}.
+\end{equation}
+A border is drawn a little inside its sheet, and lettering may reach slightly past it. The sheet is accepted
+when
+\begin{equation}
+  0.88 \le r_w,\, r_h \le 1.02 \quad\text{and}\quad |r_w - r_h| \le 0.06 ,
+\end{equation}
+and among the accepted ones the smallest $|1-r_w| + |1-r_h|$ wins. $S=1$ is tried first, then the drawing's
+own dimension scale, then the usual drafting scales. \emph{Example:} a border of $43\times33$ inches gives
+$r_w = 43/44 = 0.977$ and $r_h = 33/34 = 0.971$ for ANSI~E, so the page is exactly $44\times34$ inches.
+
+Without a match the page is fitted to the drawing at true size, up to \emph{Max page}. Any other entry in
+the list forces that sheet for all drawings.
+
+\subsection{Views}
+A view on a sheet looks at the model from a direction $\hat n$ towards a target $\mathbf t$. AutoCAD's
+arbitrary-axis rule \cite{dxf} gives the horizontal direction of the view,
+\begin{equation}
+  \hat u = \frac{\hat a \times \hat n}{|\hat a \times \hat n|}, \qquad
+  \hat v = \hat n \times \hat u, \qquad
+  \hat a = \begin{cases} \hat y & |n_x|, |n_y| < 1/64\\ \hat z & \text{otherwise,}\end{cases}
+\end{equation}
+so a model point $\mathbf p$ has the view coordinates
+$\mathbf q = (\hat u\cdot\mathbf d,\ \hat v\cdot\mathbf d,\ \hat n\cdot\mathbf d)$ with
+$\mathbf d = \mathbf p - \mathbf t$. The view shows a strip of the model of height $H_v$ in a frame of
+height $H_f$ on the sheet, turned by the twist angle $\tau$, which places the point at
+\begin{equation}
+  \mathbf s = \mathbf c_f + \frac{H_f}{H_v}\bigl(R(\tau)\,\mathbf q_{xy} - \mathbf c_v\bigr),
+\end{equation}
+where $\mathbf c_f$ and $\mathbf c_v$ are the centres of the frame and of the view.
+
+\subsection{Hidden lines}
+Views marked \emph{hide when plotting} are drawn without the lines that lie behind a face. On a line
+$\mathbf p(t) = \mathbf p_0 + t(\mathbf p_1 - \mathbf p_0)$ the distances $s_1, s_2, s_3$ to the three sides
+of a triangle, and the height $h$ of its plane above the line, all have the form $a + bt$. The line is
+covered exactly where all four are positive,
+\begin{equation}
+  s_1(t) > 0,\quad s_2(t) > 0,\quad s_3(t) > 0,\quad h(t) > \varepsilon ,
+\end{equation}
+and since each condition holds on one side of $t = -a/b$, the covered part is one interval per triangle.
+What is left after removing all of them is drawn. The result is exact and stays a vector drawing.
+$\varepsilon$ keeps the edges of a face from being hidden by the face itself.
+
+\subsection{Resolution}
+\emph{Vector} is the default and the best quality there is: lines stay lines, and images keep every pixel.
+A number in dots per inch turns each page into one image, for viewers that struggle with very dense sheets.
+
+\section{Searchable text and OCR}
+The text layer is invisible and lies on top of the page. The picture is never changed.
+\begin{itemize}
+  \item \textbf{Drawings:} the strings are known, so they are written as they are, exactly over their
+    outlines. Nothing is guessed.
+  \item \textbf{Scans and images} are read by OCR. \emph{Automatic} reads only pages without text.
+\end{itemize}
+A page of $A$ square inches has $d^2A$ pixels at $d$ dots per inch. With a budget of
+$N = 2\times10^{8}$ pixels, $d^2 A \le N$ gives the reading resolution
+\begin{equation}
+  d = \min\left(300,\ \sqrt{\frac{N}{A}}\right) .
+\end{equation}
+The page is read in overlapping tiles, so memory stays bounded.
+
+\begin{center}\small
+\begin{tabular}{@{}lccl@{}}\toprule
+Engine & Words read & Time per D-size sheet & Graphics card\\\midrule
+RapidOCR & 86\,\% and 98\,\% & 42\,s and 23\,s & AMD or nVidia\\
+Tesseract (built in) & 48\,\% and 57\,\% & 33\,s and 14\,s & no\\
+\bottomrule\end{tabular}\end{center}
+Measured on two drawings whose text is known, turned into images at 300 dots per inch, on one processor
+core. Old, faint or handwritten scans will read worse than this.
+
+\textbf{Graphics card.} Replace the package \cmd{onnxruntime} in the environment file with
+\cmd{onnxruntime-directml} (Windows, AMD or nVidia) or \cmd{onnxruntime-gpu} (nVidia). dwg2pdf then uses the
+card by itself. Only OCR can use one; the rest of the work has no arithmetic to hand over.
+
+\section{AutoCAD as the last resort}
+The core console runs a small AutoLISP program from the script file. It recognises the sheet as in
+Section~\ref{sec:size}, plots it with \cmd{DWG To PDF.pc3} in a single call, tries the next variant if no PDF
+appears, and reports back. The idea comes from Mike's \emph{DWG to PDF Batch Converter} 1.9.
+
+\textbf{This route has not been run in AutoCAD yet.} It was tested in an AutoLISP interpreter against a model
+of the plot dialogue. If it fails, the \emph{message} column quotes AutoCAD's own last lines.
+
+\textbf{Avoid working in AutoCAD during such a run.} The full AutoCAD is started as a private, hidden
+instance, but both share plotters and settings.
+
+\section{Results on the example drawings}
+\begin{figure}[ht]\centering
+\begin{tikzpicture}
+\begin{axis}[ybar,width=0.92\linewidth,height=6.4cm,bar width=15pt,ymin=0,ymax=122,
+  symbolic x coords={R11/R12,R14,2000,2004,2018,all},xtick=data,enlarge x limits=0.12,
+  ylabel={drawings converted},legend style={at={(0.40,0.97)},anchor=north,draw=none},
+  legend image code/.code={\draw[#1] (0cm,-0.08cm) rectangle (0.3cm,0.12cm);},
+  nodes near coords,nodes near coords style={font=\scriptsize},axis lines*=left,ymajorgrids,
+  grid style={gray!25}]
+\addplot[fill=gray!45,draw=gray!80] coordinates {(R11/R12,26) (R14,28) (2000,8) (2004,10) (2018,1) (all,73)};
+\addplot[fill=accent,draw=accent] coordinates {(R11/R12,54) (R14,30) (2000,8) (2004,10) (2018,3) (all,105)};
+\legend{version 0.5.2,this version}
+\end{axis}\end{tikzpicture}
+\caption{105 drawings from the GBT and Q-band archives, by file format, without AutoCAD.}
+\end{figure}
+\begin{itemize}
+  \item 105 of 105 convert, none incomplete. Every page was looked at.
+  \item 87 were recognised as standard sheets; the other 18 were fitted to the drawing.
+  \item 87 to 117 seconds on two processor cores in repeated runs. Two files at once take half the time of one (48.1 against 95.1
+    seconds for the 30 heaviest drawings); more than one per core gains nothing.
+\end{itemize}
+\textbf{Convert again:} PDFs that version 0.5.2 or older made from R11/R12 drawings. The decoder used then lost
+the points of polylines without saying so; 24 of the 26 that did convert change.
+
+\section{When something goes wrong}
+{\small
+\begin{longtable}{@{}p{0.36\linewidth}p{0.58\linewidth}@{}}\toprule
+What you see & What to do\\\midrule\endhead
+A file takes very long & Press Skip. It gets another try at the end.\\[2pt]
+Status \cmd{partial} & Read the \emph{problems} column. With AutoCAD installed the file is tried there by itself.\\[2pt]
+The page has the wrong size & Choose the sheet under Page Setup, Paper.\\[2pt]
+The drawing is tiny on its page & Tick \emph{Ignore stray far-flung entities} (Page Setup).\\[2pt]
+The model is shown instead of the sheet, or the reverse & Page Setup, Layouts.\\[2pt]
+Text cannot be found & Page Setup, Searchable text: not \emph{No text layer}. For scans install RapidOCR.\\[2pt]
+Memory runs short & Convert fewer files at once, or limit the resolution of image files.\\[2pt]
+``\ldots is open in another program; saved as \ldots'' & Close the PDF in the viewer. The new one is next to it.\\[2pt]
+Nothing starts & \cmd{python dwg2pdf.py -{}-probe} lists the engines and what is missing.\\[2pt]
+You need to report a fault & Performance, Log file: it records everything.\\
+\bottomrule\end{longtable}}
+
+\section{All command-line options}
+Written from the program itself. Each has a control in the window, except \cmd{-{}-probe},
+\cmd{-{}-version} and \cmd{-{}-dry-run}, for which the window has its own displays.
+{\small\input{options}}
+
+\section{Known limits}
+\begin{itemize}
+  \item AutoCAD, a graphics card and the mamba environments on Windows have not been tested.
+  \item Perspective views are drawn without perspective, and clipping planes of views are ignored. Both are
+    mentioned in the results.
+  \item Circles do not hide the lines behind them, as they would in AutoCAD.
+  \item R13 and newer drawings that only \cmd{ezdwg} can read give the model without the sheets, and are
+    marked \cmd{partial}.
+  \item Windows metafiles (\cmd{.emf}, \cmd{.wmf}) can be converted only on Windows.
+\end{itemize}
+
+\begin{thebibliography}{9}\addcontentsline{toc}{section}{References}
+\bibitem{libredwg} Free Software Foundation, ``GNU LibreDWG,'' version 0.15.9622-274-g958072b, Dec. 2026. [Online]. Available: \url{https://github.com/LibreDWG/libredwg}
+\bibitem{ezdxf} M. Moitzi, ``ezdxf documentation,'' version 1.4.5. [Online]. Available: \url{https://ezdxf.mozman.at/docs/}
+\bibitem{ezdwg} ``ezdwg,'' \emph{Python Package Index}, version 0.24.0, Dec. 12, 2026. [Online]. Available: \url{https://pypi.org/project/ezdwg/}
+\bibitem{oda} Open Design Alliance, ``What are ODA Viewer and ODA File Converter?'' [Online]. Available: \url{https://www.opendesign.com/node/3218}
+\bibitem{dxf} Autodesk, Inc., ``DXF Reference: Arbitrary Axis Algorithm,'' \emph{AutoCAD Developer Documentation}. [Online]. Available: \url{https://help.autodesk.com/view/OARX/2025/ENU/}
+\end{thebibliography}
+\end{document}

@@ -848,42 +848,22 @@ def test_cancel_hook() -> None:
             shutil.copy(base[i % len(base)], root / ("sheet-%02d.dxf" % i))
         sources = sorted(root.glob("*.dxf"))
 
-        # Serial path: stops BEFORE starting another drawing.
-        out = Path(tmp) / "serial"
-        calls = {"n": 0}
-
-        def stop_after_one() -> bool:
-            calls["n"] += 1
-            return calls["n"] > 1
-
-        rows = engine.run_batch(
-            sources, root, out, chain, engine.PageSpec(paper="AUTO"),
-            workers=1, should_cancel=stop_after_one)
-        chk("serial: cancelling stops the run",
-            0 < len(rows) < len(sources))
-        chk("serial: completed work is still returned",
-            all(r["status"] == "ok" for r in rows))
-        chk("serial: no PDF for a drawing that never ran",
-            len(list(out.rglob("*.pdf"))) == len(rows))
-
-        # Parallel path.  MORE JOBS THAN WORKERS, deliberately: with one
-        # job per worker every future is already in flight when the
-        # first completes, and letting in-flight drawings finish is the
-        # documented behaviour -- killing a worker mid-plot can leave a
-        # half-written PDF where a deliverable should be.
-        out = Path(tmp) / "parallel"
-        calls = {"n": 0}
-
-        def stop_after_three() -> bool:
-            calls["n"] += 1
-            return calls["n"] > 3
-
-        rows = engine.run_batch(
-            sources, root, out, chain, engine.PageSpec(paper="AUTO"),
-            workers=2, should_cancel=stop_after_three)
-        chk("parallel: cancelling stops the run",
-            0 < len(rows) < len(sources))
-        chk("parallel: completed work is still returned", bool(rows))
+        # 0.6.0: every drawing runs in a process of its own and its PDF is
+        # moved into place in one step, so Cancel stops at once.
+        for workers, label in ((1, "one at a time"), (2, "two at once")):
+            out = Path(tmp) / label.replace(" ", "-")
+            finished = []
+            rows = engine.run_batch(
+                sources, root, out, chain, engine.PageSpec(paper="AUTO"),
+                workers=workers,
+                progress=lambda n, total, row: finished.append(row),
+                should_cancel=lambda: len(finished) >= 2)
+            chk("%s: cancelling stops the run" % label,
+                2 <= len(rows) < len(sources))
+            chk("%s: completed work is still returned" % label,
+                all(r["status"] == "ok" for r in rows))
+            chk("%s: no PDF for a drawing that did not finish" % label,
+                len(list(out.rglob("*.pdf"))) == len(rows))
 
         # An absent hook must change nothing at all.
         out = Path(tmp) / "nohook"
@@ -892,13 +872,6 @@ def test_cancel_hook() -> None:
             workers=2)
         chk("no hook: every drawing still converts",
             sum(1 for r in rows if r["status"] == "ok") == len(sources))
-
-    import inspect
-    src = inspect.getsource(engine.run_batch)
-    chk("cancellation is checked BEFORE each serial drawing",
-        "Cancel should not start" in src)
-    chk("pass 2 is not entered after a cancel",
-        "cancelled before pass 2" in src)
 
 
 def test_log_noise() -> None:
@@ -1153,7 +1126,7 @@ def test_prompt_answers() -> None:
     chk("every rule has a distinct fragment",
         len({f for f, _ in backend._PROMPT_ANSWERS})
         == len(backend._PROMPT_ANSWERS))
-    chk("prompt mode is the default (0.5.0)", backend.mode == "prompt")
+    chk("the program inside AutoCAD is the default (0.6.0)", backend.mode == "lisp")
     chk("the .scr path is still reachable for comparison",
         "script" in engine.build_parser().format_help())
 
@@ -1242,10 +1215,13 @@ def test_layouts_default() -> None:
     """
     import tempfile
 
-    chk("PageSpec defaults back to 'model' (0.5.1)",
-        engine.PageSpec(paper="AUTO").layouts == "model")
-    chk("the CLI default matches the dataclass",
-        engine.build_parser().get_default("layouts") == "model")
+    # 0.6.0: 'auto' again, and safely this time -- the view on such a sheet
+    # is drawn now, so the sheet carries the drawing instead of a frame.
+    chk("PageSpec defaults to 'auto' (0.6.0)",
+        engine.PageSpec().layouts == "auto")
+    chk("the CLI defaults match the dataclass",
+        engine.spec_from_args(engine.build_parser().parse_args(["x"]))
+        == engine.PageSpec())
     chk("'auto' is still selectable",
         engine.PageSpec(paper="AUTO", layouts="auto").layouts == "auto")
     chk("the paper/model weighting is a documented tunable",
@@ -1277,8 +1253,17 @@ def test_layouts_default() -> None:
     chk("the fixture reproduces the shape (few paper, many model)",
         0 < drawable < 50 and sum(1 for _ in doc.modelspace()) > 300)
     chk("the pre-0.5.1 rule WOULD have chosen paperspace", drawable > 0)
-    chk("auto now chooses model space, not the title block",
-        picked(doc) == ["Model"])
+    chk("auto takes the sheet, because its view shows the model",
+        picked(doc) == ["Layout1"])
+    import dwg2pdf_render as render
+    report = render.RenderReport()
+    render.draw_layout(doc, psp, backend._build_config(spec), report)
+    chk("and the model really is on that page (the 0.5.0 regression)",
+        report.views_drawn == 1 and report.primitives > 100)
+    for vp in psp.query("VIEWPORT"):
+        vp.dxf.discard("view_height")
+    chk("a view that cannot be read brings the model page back",
+        "Model" in picked(doc))
 
     # A genuine paperspace sheet must still win.
     doc2 = ezdxf.new(setup=True)

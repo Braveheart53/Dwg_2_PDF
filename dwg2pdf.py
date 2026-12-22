@@ -7,69 +7,53 @@ become a directory tree of PDFs, repeatably, without a human clicking through
 a plot dialog once per sheet -- and where the drawings are old enough that
 several of them will not convert cleanly on the first attempt.
 
-Why a *backend* abstraction
----------------------------
-DWG is a closed binary format.  There is no pure-Python reader for it, so every
-route to a PDF goes through some external program.  Which program you have
-available depends on what is installed and on what you are licensed to use, and
-those differ between machines.  Rather than hard-code one of them, this module
-defines a small :class:`Backend` interface and ships seven implementations.
-The CLI probes the machine, picks the best available one, and tells you what it
-picked.  If you later install a better tool, nothing here has to change.
+How a drawing is converted
+--------------------------
+DWG is a closed format, so several independent readers are tried.  Each is a
+:class:`Backend`; :func:`select_backend_chain` puts them in order.
 
-The backends, in the default preference order
----------------------------------------------
-==== ======================== ============================================
-Rank Backend                  Notes
-==== ======================== ============================================
-1    ``accoreconsole``        AutoCAD's headless core console.  Highest
-                              fidelity: real plot styles (CTB/STB), real
-                              page setups, real layouts.  Needs AutoCAD.
-                              Parallel-safe.
-2    ``acad-com``             The FULL AutoCAD, driven over COM with
-                              ``Application.Visible = False``.  Same
-                              fidelity plus xrefs and SHX fonts, no
-                              window.  Windows + ``pywin32``.  SERIAL
-                              ONLY -- one COM ``Application`` object.
-3    ``qcad``                 QCAD Professional's ``dwg2pdf``.  Best CLI
-                              ergonomics of the lot (paper, scale, margin,
-                              mono, auto-fit as flags).  Paid, ~modest.
-4    ``trueview``             Autodesk DWG TrueView driven by a ``.scr``
-                              script.  **DISABLED** -- see the warning
-                              below.  Listed for completeness only; it is
-                              never placed in an automatic chain.
-5    ``oda+ezdxf``            ODA File Converter does DWG->DXF, then ezdxf
-                              renders the DXF.  Fully scriptable and cross
-                              platform.  *Licence caveat below.*
-6    ``libredwg+ezdxf``       GNU LibreDWG ``dwg2dxf`` does DWG->DXF, then
-                              ezdxf renders it.  GPL-3, free for any use,
-                              but the DWG decoder is less complete.
-                              **Bundled** for Windows x86-64 in
-                              ``vendor/libredwg-win64/``, so this route
-                              needs nothing installed.
-7    ``ezdxf``                No external tool at all.  DXF input only.
-==== ======================== ============================================
+====================  ======================================================
+Backend               What it is
+====================  ======================================================
+``libredwg+ezdxf``    GNU LibreDWG (bundled) decodes, ezdxf draws
+``ezdwg+ezdxf``       second reader, for files LibreDWG refuses
+``ezdxf``             DXF files
+``image``             TIFF, PNG, JPEG and others, by file type
+``oda+ezdxf``         ODA File Converter; only when named, see the note
+``qcad``              QCAD Professional, if installed
+``accoreconsole``     AutoCAD without a window, see :mod:`dwg2pdf_autocad`
+``acad-com``          the full AutoCAD, one drawing at a time
+``trueview``          off: it crashes when driven by a script
+====================  ======================================================
 
-.. warning::
-   **DWG TrueView is disabled** (``TrueViewBackend.unreliable = True``).  It
-   was tried on a real machine and did not fail gracefully: an
-   ``Unhandled Exception c0000027`` (STATUS_UNWIND), and a modal
-   *configuration file may be locked* dialog that blocks an unattended run
-   indefinitely.  It is excluded from every automatic chain and cannot be
-   substituted for ``accoreconsole``.
+All drawings go through the engines without AutoCAD first; only what is still
+missing or incomplete goes to AutoCAD.  :mod:`dwg2pdf_runner` gives every
+drawing a process of its own, :mod:`dwg2pdf_render` draws and checks the page,
+:mod:`dwg2pdf_ocr` makes scans searchable.
 
-.. warning::
-   **ODA File Converter licence.**  The Open Design Alliance states that its
-   free tools may be used by non-members "for non-commercial applications
-   only" [ODA-FAQ]_.  If this drawing set is being converted in support of paid
-   or contract work, backend 4 is not licensed to you unless your organisation
-   is an ODA member.  Backends 1, 2, 3 and 5 have no such restriction.  The
-   module therefore never silently selects ``oda+ezdxf``: it must either be the
-   only backend present, or be named explicitly with ``--backend``.
+.. note::
+   ODA's free tools may be used by non-members for non-commercial purposes
+   only [ODA-FAQ]_.  ``oda+ezdxf`` is therefore never chosen by itself.
 
 Revision history
 ----------------
 Semantic versioning, newest first: External.Internal.Working.
+
+0.6.0
+    Tested on 105 example drawings: 105 convert without AutoCAD (0.5.2: 73).
+
+    * Newest LibreDWG for Windows and Linux; ``ezdwg`` as a second reader.
+    * Views on sheets are drawn, tilted ones and those of R12 to R14 files
+      included, with frozen layers and hidden-line removal.
+    * The sheet is chosen over a 3-D model, and its size is recognised from
+      the border.
+    * The drawing's own text is searchable; scans are read by OCR.
+    * A page with something missing has the status ``partial`` and says what.
+    * One process per file: Skip, a time limit that works, a second try for
+      files that were set aside, engines in passes with AutoCAD last.
+    * AutoCAD plots by a program of its own (not yet run in AutoCAD).
+    * ``--skip-existing`` no longer mistakes ``s001-2a.pdf`` for ``s001``.
+    * Image options reach the workers; images keep every pixel by default.
 
 0.5.2
     **The accoreconsole plot driver was desynchronised in two places, and
@@ -1044,7 +1028,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 __author__ = "William W. Wallace"
 __email__ = "naval.antennas@gmail.com"
 __phone__ = "(304) 456-2216"
-__revision__ = "0.5.2"
+__revision__ = "0.6.0"
 __all__ = [
     "PageSpec",
     "ConversionResult",
@@ -1123,6 +1107,8 @@ PAPER_SIZES_MM: dict[str, tuple[float, float]] = {
     "ANSI_C": (431.8, 558.8),
     "ANSI_D": (558.8, 863.6),
     "ANSI_E": (863.6, 1117.6),
+    "ARCH_A": (228.6, 304.8),
+    "ARCH_B": (304.8, 457.2),
     "ARCH_C": (457.2, 609.6),
     "ARCH_D": (609.6, 914.4),
     "ARCH_E": (914.4, 1219.2),
@@ -1709,12 +1695,10 @@ class PageSpec:
         ``max_page_mm``).  It never crops, which makes it the safe default
         for a drawing set nobody has inspected yet.
 
-        ``"AUTO"`` asks the *drawing* what sheet it was set up for: the size
-        stored in its paperspace page setup, which is what the person who
-        drew it chose when they last plotted it.  When a layout carries no
-        usable page setup -- true of any modelspace-only drawing -- AUTO
-        falls back to FIT for that sheet, so a mixed archive still converts
-        in one pass.  See :meth:`EzdxfBackend._auto_page_from_layout`.
+        ``"AUTO"`` compares the drawing's border with the standard sheets
+        and uses the one it was drawn for, at the true scale.  A drawing
+        with no recognisable border falls back to FIT, so a mixed archive
+        still converts in one pass.  See :meth:`EzdxfBackend._choose_page`.
     units : str
         What one drawing unit means: ``"auto"``, ``"mm"``, ``"inch"``,
         ``"ft"``, ``"cm"`` or ``"m"``.
@@ -1741,7 +1725,7 @@ class PageSpec:
     trim_outliers : bool
         Fit the page to the drawing's *robust* extents, excluding stray
         far-flung entities from the fit.  Off by default because it changes
-        what the page shows; see ``_robust_render_box``.
+        what the page shows; see :func:`dwg2pdf_render.trimmed_box`.
     outlier_factor : float
         How many times the 95th-percentile entity span an entity must exceed
         before it is treated as an outlier.  Default 20.
@@ -1775,7 +1759,7 @@ class PageSpec:
         records it.
     """
 
-    paper: str = "FIT"
+    paper: str = "AUTO"
     units: str = "auto"
     landscape: bool = False
     max_page_mm: float = 1189.0
@@ -1788,11 +1772,25 @@ class PageSpec:
     #: (empty)" and fall through to the AutoCAD passes for no reason --
     #: a large share of the 956 failures on the field run.  "auto"
     #: renders paper space when model space is empty.
-    layouts: str = "model"
+    layouts: str = "auto"
     monochrome: bool = True
     lineweight_scale: float = 1.0
     background: str = "white"
     dpi: int = 300
+    #: "auto" turns a named sheet to match the drawing; "landscape" and
+    #: "portrait" force it.  ``landscape=True`` is the older spelling.
+    orientation: str = "auto"
+    #: 0 keeps drawings as vectors.  A number turns each page into one image
+    #: at that many dots per inch.
+    raster_dpi: int = 0
+    #: Remove hidden lines in the views that ask for it.
+    hidden_lines: bool = True
+    #: "auto", "off" or "all"; see :mod:`dwg2pdf_ocr`.
+    ocr: str = "auto"
+    ocr_lang: str = "eng"
+    ocr_engine: str = "auto"
+    #: "auto" uses a graphics card for OCR when one can be used.
+    gpu: str = "auto"
 
     def size_mm(self) -> tuple[float, float]:
         """Return ``(width, height)`` in millimetres, honouring orientation.
@@ -1835,7 +1833,10 @@ class ConversionResult:
     backend : str
         Name of the backend that ran.
     status : str
-        ``"ok"``, ``"skipped"``, ``"failed"`` or ``"dry-run"``.
+        ``"ok"``; ``"partial"``, a PDF with something missing, named in
+        ``problems``; ``"skipped"``, already converted; ``"set-aside"``, the
+        operator pressed Skip or the time limit ran out; ``"failed"``;
+        ``"cancelled"``; ``"dry-run"``.
     seconds : float
         Wall-clock time for this file.
     message : str
@@ -1854,6 +1855,14 @@ class ConversionResult:
     seconds: float = 0.0
     message: str = ""
     entity_count: int = 0
+    #: What is missing from the page.  Not empty means status "partial".
+    problems: list[str] = dataclasses.field(default_factory=list)
+    #: Remarks about a page that is complete.
+    notes: list[str] = dataclasses.field(default_factory=list)
+    page: str = ""
+    text: str = ""
+    #: Rank against another imperfect result for the same drawing.
+    score: tuple = ()
 
     def as_row(self) -> dict[str, Any]:
         """Flatten to a dict suitable for :mod:`csv` and :mod:`json`."""
@@ -1866,6 +1875,10 @@ class ConversionResult:
             "seconds": round(self.seconds, 3),
             "entity_count": self.entity_count,
             "message": self.message,
+            "page": self.page,
+            "text": self.text,
+            "problems": "; ".join(self.problems),
+            "notes": "; ".join(self.notes),
         }
 
 
@@ -1873,6 +1886,15 @@ class ConversionResult:
 # ===========================================================================
 # Backend interface
 # ===========================================================================
+#: Called as ``STAGE_HOOK(stage, fraction)`` while a drawing is worked on.
+#: Set by the worker process; ``None`` means nobody is watching.
+STAGE_HOOK: Optional[Callable[[str, float], None]] = None
+
+#: Called with the process number of a program that was started but is not a
+#: child process (AutoCAD over COM), so that Skip can stop it as well.
+HELPER_HOOK: Optional[Callable[[int], None]] = None
+
+
 class Backend:
     """Base class for a DWG/DXF-to-PDF conversion route.
 
@@ -1923,6 +1945,16 @@ class Backend:
             process this backend spawns.
         """
         self.timeout = timeout
+        #: Filled in by backends that can check their own work.
+        self.report: Any = None
+        #: View settings recovered from the DWG; see dwg2pdf_render.
+        self.saved_views: Sequence[Any] = ()
+
+    @staticmethod
+    def tell(stage: str, fraction: float) -> None:
+        """Say how far the current drawing is, for its progress bar."""
+        if STAGE_HOOK is not None:
+            STAGE_HOOK(stage, fraction)
 
     # -- discovery ---------------------------------------------------------
     @classmethod
@@ -1975,6 +2007,19 @@ class Backend:
                 result.message = f"{len(good)} page file(s), " + ", ".join(
                     _human_bytes(p.stat().st_size) for p in good[:4]
                 )
+                report = self.report
+                if report is not None:
+                    result.problems = list(report.problems)
+                    result.notes = list(report.notes)
+                    result.page = "; ".join(report.page_sizes)
+                    result.score = report.score()
+                    if report.text_items:
+                        result.text = ("%d strings from the drawing"
+                                       % report.text_items)
+                    if report.problems:
+                        # 0.6.0: a page with something missing used to be
+                        # called "ok".  It is kept, and it is named.
+                        result.status = "partial"
         except subprocess.TimeoutExpired:
             result.status = "failed"
             result.message = f"timed out after {self.timeout:.0f} s"
@@ -2163,9 +2208,16 @@ class ImageBackend(Backend):
     #: ===== ============ ==================
     #:
     #: multiplied by the worker count.  600 dpi archival scans are common
-    #: and there is nothing to be gained by carrying that resolution into a
-    #: PDF nobody will plot at 1:1.
-    MAX_OUTPUT_DPI = 200.0
+    #: and cost memory accordingly.
+    #:
+    #: 0.6.0: 0 = keep every pixel, by the operator's decision ("highest
+    #: resolution possible").  It was 200.  Lower it, or lower the number of
+    #: drawings converted at once, when memory runs short.
+    MAX_OUTPUT_DPI = 0.0
+
+    #: A Windows metafile has no pixels of its own; it is drawn at this
+    #: resolution unless a cap is set.
+    METAFILE_DPI = 400.0
 
     @classmethod
     def _downsample(cls, frame: Any, w_mm: float, h_mm: float) -> tuple[Any, bool]:
@@ -2197,6 +2249,8 @@ class ImageBackend(Backend):
         """
         from PIL import Image
 
+        if cls.MAX_OUTPUT_DPI <= 0:
+            return frame, False
         width_in = max(w_mm, 1.0) / 25.4
         height_in = max(h_mm, 1.0) / 25.4
         target = (max(1, int(width_in * cls.MAX_OUTPUT_DPI)),
@@ -2324,7 +2378,8 @@ class ImageBackend(Backend):
                 _LOG.info("%s: no DPI metadata, assuming %g dpi",
                           source.name, cls.ASSUMED_DPI)
 
-            target_w = max(1, int(w_mm / 25.4 * cls.MAX_OUTPUT_DPI))
+            cap = cls.MAX_OUTPUT_DPI or cls.METAFILE_DPI
+            target_w = max(1, int(w_mm / 25.4 * cap))
             if image.width > target_w:
                 image = image.resize(target_w / image.width)
 
@@ -2671,7 +2726,7 @@ class EzdxfBackend(Backend):
 
 
     name = "ezdxf"
-    rank = 7
+    rank = 8
     reads_dwg = False
     parallel_safe = True
 
@@ -2979,136 +3034,6 @@ class EzdxfBackend(Backend):
         return repaired
 
     @staticmethod
-    def _robust_render_box(layout_obj, spec: PageSpec):
-        """Find the drawing's *real* extents, ignoring stray entities.
-
-        Returns ``(render_box_or_None, note_or_empty_string)``.
-
-        Two kinds of stray, and they need different tests
-        ------------------------------------------------
-        **Outliers in size.**  One entity far larger than the rest --
-        measured on a real DWG, an ``INSERT`` spanning 3,411,857 units
-        against a median of 838 and a next-largest of 14,300, almost
-        certainly a block reference carrying an absurd scale factor.
-
-        **Outliers in position.**  Entities of perfectly ordinary size
-        parked a long way from everything else.  Measured on a real
-        archive: the sheet occupies (3130, -1846) to (3174, -1812),
-        44 x 34 units, while a single ``TEXT`` sits at (4873, -3640) and a
-        frozen layer sits at (11, 5).  Full extents 4862 x 3654;
-        real content 72 x 115.  **Every entity is small** -- the largest
-        spans 44 units, the median 0.5 -- so a size test sees nothing wrong
-        and the page is still sized to the empty space between them.
-
-        The first version of this method tested size only, which is why it
-        reported "no outliers found" on exactly the drawings that needed it.
-        Both tests now run.
-
-        The positional test
-        -------------------
-        Entity centres are reduced to their median and their median absolute
-        deviation (MAD) -- a robust scale estimator that a handful of strays
-        cannot inflate, unlike a standard deviation.  An entity whose centre
-        lies more than ``outlier_factor`` MADs from the median on either
-        axis is excluded from the page fit.  With everything genuinely
-        clustered on one sheet the MAD is small and the strays stand out by
-        orders of magnitude; with content legitimately spread across the
-        sheet the MAD is comparable to the sheet and nothing is excluded.
-
-        Nothing is deleted either way.  The box is passed to the backend as
-        ``render_box``, so an excluded entity is still drawn -- it is simply
-        no longer allowed to define the page -- and the note is returned so
-        the manifest records that it happened.
-        """
-        from ezdxf import bbox
-        from ezdxf.math import BoundingBox2d
-
-        records = []
-        for entity in layout_obj:
-            try:
-                box = bbox.extents([entity], fast=True)
-            except Exception:  # noqa: BLE001 - a bad entity is not fatal here
-                continue
-            if not box.has_data:
-                continue
-            centre = box.center
-            records.append(
-                (max(box.size.x, box.size.y), float(centre.x),
-                 float(centre.y), box)
-            )
-
-        if len(records) < 8:
-            # Too few entities for a percentile or a MAD to mean anything.
-            return None, ""
-
-        def _median(values: list[float]) -> float:
-            ordered = sorted(values)
-            mid = len(ordered) // 2
-            if len(ordered) % 2:
-                return ordered[mid]
-            return 0.5 * (ordered[mid - 1] + ordered[mid])
-
-        def _mad(values: list[float], centre: float) -> float:
-            return _median([abs(v - centre) for v in values])
-
-        spans = [r[0] for r in records]
-        xs = [r[1] for r in records]
-        ys = [r[2] for r in records]
-
-        # --- size test -----------------------------------------------
-        p95_span = sorted(spans)[int(0.95 * (len(spans) - 1))]
-        span_limit = p95_span * spec.outlier_factor
-
-        # --- position test --------------------------------------------
-        med_x, med_y = _median(xs), _median(ys)
-        mad_x, mad_y = _mad(xs, med_x), _mad(ys, med_y)
-        # A MAD of zero (everything on one line) would reject everything;
-        # fall back to the span scale, which is never zero for real content.
-        scale_x = mad_x if mad_x > 0 else max(p95_span, 1e-9)
-        scale_y = mad_y if mad_y > 0 else max(p95_span, 1e-9)
-        pos_limit_x = scale_x * spec.outlier_factor
-        pos_limit_y = scale_y * spec.outlier_factor
-
-        keep, n_size, n_pos = [], 0, 0
-        for span, cx, cy, box in records:
-            if span > span_limit:
-                n_size += 1
-                continue
-            if (abs(cx - med_x) > pos_limit_x
-                    or abs(cy - med_y) > pos_limit_y):
-                n_pos += 1
-                continue
-            keep.append(box)
-
-        dropped = n_size + n_pos
-        if dropped == 0 or not keep:
-            return None, ""
-
-        merged = BoundingBox2d()
-        for box in keep:
-            merged.extend([box.extmin, box.extmax])
-
-        full = BoundingBox2d()
-        for _s, _x, _y, box in records:
-            full.extend([box.extmin, box.extmax])
-
-        reasons = []
-        if n_size:
-            reasons.append(
-                "%d oversized (largest span %.0f vs p95 %.0f)"
-                % (n_size, max(spans), p95_span)
-            )
-        if n_pos:
-            reasons.append("%d far from the rest" % n_pos)
-        note = (
-            "%d stray entity/entities excluded from the page fit "
-            "[%s]; extents %.0fx%.0f -> %.0fx%.0f"
-            % (dropped, ", ".join(reasons),
-               full.size.x, full.size.y, merged.size.x, merged.size.y)
-        )
-        return merged, note
-
-    @staticmethod
     def _empty_census(doc) -> str:
         """Describe what IS in a drawing that rendered nothing.
 
@@ -3159,6 +3084,48 @@ class EzdxfBackend(Backend):
         except Exception:               # noqa: BLE001 - never mask the real error
             return ""
 
+    @classmethod
+    def _auto_layouts(cls, doc, paper_names):
+        """Choose the layouts for ``--layouts auto``.
+
+        Returns
+        -------
+        tuple
+            ``(names, reason)``; the name ``None`` stands for model space.
+        """
+        from dwg2pdf_render import sheet_views
+
+        model_entities = len(doc.modelspace())
+        candidates = []                 # (name, drawable, live views, dead)
+        for name in paper_names:
+            psp = doc.paperspace(name)
+            drawable = sum(1 for e in psp if e.dxftype() != "VIEWPORT")
+            if not drawable:
+                continue
+            views, _off = sheet_views(psp)
+            live = sum(1 for vp in views
+                       if (vp.dxf.get("view_height") or 0.0) > 0.0)
+            candidates.append((name, drawable, live, len(views) - live))
+        if not candidates:
+            return [None], "paper space is empty"
+        names = [c[0] for c in candidates]
+        if model_entities == 0:
+            return names, "model space is empty"
+        if any(c[2] for c in candidates):
+            if any(c[3] for c in candidates):
+                # Part of the model would be missing from the sheet, so give
+                # the model as well rather than lose it.
+                return names + [None], "sheet, plus model: a view is unreadable"
+            return names, "the sheet shows the model through its views"
+        best = max(c[1] for c in candidates)
+        if best >= model_entities * cls.AUTO_PAPER_SHARE:
+            return names, "paper space holds more than model space"
+        saved_on_sheet = int(doc.header.get("$TILEMODE", 1) or 0) == 0
+        if saved_on_sheet:
+            return names + [None], "saved on the sheet, no readable view"
+        return [None], ("model space holds %d objects, the best sheet %d"
+                        % (model_entities, best))
+
     def _iter_layouts(self, doc, spec: PageSpec):
         """Yield ``(name, layout_object, dxf_layout_or_None)`` per requested layout.
 
@@ -3208,35 +3175,22 @@ class EzdxfBackend(Backend):
             # detecting them.  Paperspace has to carry a real share of
             # the drawing, not just a frame around a viewport it cannot
             # render.
-            model = doc.modelspace()
-            model_entities = sum(1 for _ in model)
-            with_content = []
-            for name in paper_names:
-                psp = doc.paperspace(name)
-                drawable = sum(
-                    1 for e in psp if e.dxftype() not in ("VIEWPORT",)
-                )
-                if drawable > 0:
-                    with_content.append((name, psp, drawable))
-
-            paper_best = max((d for _, _, d in with_content), default=0)
-            paper_wins = bool(with_content) and (
-                model_entities == 0
-                or paper_best >= model_entities * self.AUTO_PAPER_SHARE
-            )
-            if paper_wins:
-                for name, psp, _ in with_content:
+            #
+            # 0.6.0: a paperspace sheet that SHOWS the model wins outright.
+            # Views are drawn now, tilted ones included, so a border around
+            # a view is the finished sheet, not a frame around nothing.
+            # Counting alone sent 121295_27_B to a 3-D truss seen from
+            # above, because the truss has more objects than the sheet.
+            # The old weighing decides only when no view can be drawn.
+            chosen, why = self._auto_layouts(doc, paper_names)
+            _LOG.debug("%s: auto layout: %s", getattr(doc, "filename", ""),
+                       why)
+            for name in chosen:
+                if name is None:
+                    yield "Model", doc.modelspace(), None
+                else:
+                    psp = doc.paperspace(name)
                     yield name, psp, psp.dxf_layout
-            else:
-                if with_content:
-                    _LOG.debug(
-                        "%s: auto chose model space (%d entities) over "
-                        "paper space (best layout has %d drawable) -- "
-                        "paperspace looks like a title block around an "
-                        "unrenderable viewport",
-                        getattr(doc, "filename", "drawing"),
-                        model_entities, paper_best)
-                yield "Model", doc.modelspace(), None
             return
 
         if want in ("paper", "paperspace"):
@@ -3275,19 +3229,22 @@ class EzdxfBackend(Backend):
         every ``--recycle-after`` files, which bounds it further.
         """
         import ezdxf
-        from ezdxf.addons.drawing import Frontend, RenderContext
-        from ezdxf.addons.drawing.pymupdf import PyMuPdfBackend
+
+        import dwg2pdf_render as render
 
         doc = None
         written: list[Path] = []
-        n_entities = 0
+        report = self.report = render.RenderReport()
         try:
+            if render.dxf_is_cut_off(source):
+                report.problem("the decoded drawing stops before its end")
+            self.tell("reading", 0.10)
             # recover.readfile() is deliberately not the default: it is much
             # slower, and a DXF written by ODA or LibreDWG moments ago is
             # clean.  Fall back to it only when the strict reader refuses.
             try:
                 doc = ezdxf.readfile(str(source))
-            except ezdxf.DXFStructureError:
+            except (ezdxf.DXFError, ValueError, UnicodeError):
                 from ezdxf import recover
 
                 doc, _auditor = recover.readfile(str(source))
@@ -3296,116 +3253,75 @@ class EzdxfBackend(Backend):
             if repaired:
                 _LOG.info("%s: applied %d decoder-artefact repair(s)",
                           source.name, repaired)
+            restored = render.restore_views(doc, self.saved_views)
+            if restored:
+                _LOG.debug("%s: restored %d view(s)", source.name, restored)
+            render.check_document(doc, report)
 
             mm_per_unit, unit_why = self._mm_per_unit(doc, spec)
             if abs(mm_per_unit - 1.0) > 1e-9:
-                _LOG.info("%s: 1 drawing unit = %g mm (%s)",
-                          source.name, mm_per_unit, unit_why)
+                _LOG.debug("%s: 1 drawing unit = %g mm (%s)",
+                           source.name, mm_per_unit, unit_why)
 
             cfg = self._build_config(spec)
-            skipped_layouts: list[str] = []
-            outlier_notes: list[str] = []
-            attempted = 0
-
-            for layout_name, layout_obj, dxf_layout in self._iter_layouts(doc, spec):
-                attempted += 1
-
+            skipped: list[str] = []
+            wanted = list(self._iter_layouts(doc, spec))
+            fallback = spec.layouts.lower() == "auto"
+            index = 0
+            while index < len(wanted):
+                name, layout_obj, dxf_layout = wanted[index]
+                index += 1
+                self.tell("drawing %s" % name,
+                          0.20 + 0.70 * (index - 1) / len(wanted))
+                count = len(layout_obj)
+                pdf_bytes = None
                 # An empty layout is not an error.  Nearly every drawing
-                # carries AutoCAD's default "Layout1"/"Layout2" whether or not
-                # anyone ever drew on them, and a real drawing set is full of
-                # them.  Skip those quietly rather than failing a sheet that
-                # converted perfectly well in modelspace.
-                layout_entities = sum(1 for _ in layout_obj)
-                if layout_entities == 0:
-                    skipped_layouts.append(f"{layout_name} (empty)")
-                    continue
-
-                page, settings = self._build_page(spec, dxf_layout, mm_per_unit)
-
-                # Decide what the page should be fitted to, before drawing.
-                render_box = None
-                if spec.trim_outliers:
-                    render_box, note = self._robust_render_box(layout_obj, spec)
-                    if note:
-                        outlier_notes.append(f"{layout_name}: {note}")
-
-                backend = PyMuPdfBackend()
-                Frontend(RenderContext(doc), backend, config=cfg).draw_layout(layout_obj)
-                try:
-                    pdf_bytes = backend.get_pdf_bytes(
-                        page, settings=settings, render_box=render_box
-                    )
-                except ValueError as exc:
-                    # ezdxf raises "empty bounding box" when a layout holds
-                    # only entities it cannot draw -- most often a paperspace
-                    # containing nothing but a VIEWPORT, since the add-on has
-                    # no 3D engine and does not render viewport contents
-                    # [EZDXF-DRAW].  That is a limitation to report, not a
-                    # conversion failure.
-                    if _unrenderable_layout(exc):
-                        skipped_layouts.append(
-                            "%s (%s)" % (layout_name, _unrenderable_layout(exc)))
-                        continue
-                    raise
-
-                stem = source.stem
-                # Only decorate the filename when more than one page file can
-                # result, so the common single-layout case gives "sheet.pdf".
-                if spec.layouts.lower() in ("model", "modelspace"):
-                    target = out_dir / f"{stem}.pdf"
+                # carries AutoCAD's default "Layout1"/"Layout2" whether or
+                # not anyone ever drew on them.
+                if count == 0:
+                    skipped.append(f"{name} (empty)")
                 else:
-                    safe = "".join(
-                        ch if ch.isalnum() or ch in "-_." else "_" for ch in layout_name
-                    )
-                    target = out_dir / f"{stem}__{safe}.pdf"
-
-                target.write_bytes(pdf_bytes)
-                written.append(target)
-                n_entities += layout_entities
-
-            if not written and spec.layouts.lower() == "auto":
-                # Belt and braces.  The non-viewport test above catches the
-                # common case, but a layout could hold only some other
-                # entity this renderer cannot draw.  AUTO promises a PDF
-                # wherever the drawing has one to give, so fall back to
-                # modelspace rather than failing a sheet that has content.
-                _LOG.info(
-                    "%s: paper space produced nothing renderable; "
-                    "falling back to model space",
-                    source.name,
-                )
-                msp = doc.modelspace()
-                msp_entities = sum(1 for _ in msp)
-                if msp_entities:
-                    page, settings = self._build_page(spec, None, mm_per_unit)
-                    render_box = None
-                    if spec.trim_outliers:
-                        render_box, note = self._robust_render_box(msp, spec)
-                        if note:
-                            outlier_notes.append("Model: " + note)
-                    backend = PyMuPdfBackend()
-                    Frontend(
-                        RenderContext(doc), backend, config=cfg
-                    ).draw_layout(msp)
-                    target = out_dir / f"{source.stem}.pdf"
-                    target.write_bytes(
-                        backend.get_pdf_bytes(
-                            page, settings=settings, render_box=render_box
-                        )
-                    )
+                    try:
+                        pdf_bytes = self._draw_page(
+                            doc, name, layout_obj, dxf_layout, spec, cfg,
+                            mm_per_unit, report,
+                            title=source.stem if name == "Model"
+                            else "%s - %s" % (source.stem, name),
+                            tell=lambda f, n=name, i=index: self.tell(
+                                "drawing " + n, 0.20 + 0.70 * (i - 1 + f)
+                                / len(wanted)))
+                    except ValueError as exc:
+                        # "empty bounding box": the layout holds only things
+                        # that cannot be drawn.  A limitation to report, not
+                        # a conversion failure.
+                        if not _unrenderable_layout(exc):
+                            raise
+                        skipped.append(
+                            "%s (%s)" % (name, _unrenderable_layout(exc)))
+                if pdf_bytes is not None:
+                    stem = source.stem
+                    if name != "Model":
+                        stem += "__" + "".join(
+                            ch if ch.isalnum() or ch in "-_." else "_"
+                            for ch in name)
+                    target = out_dir / f"{stem}.pdf"
+                    target.write_bytes(pdf_bytes)
                     written.append(target)
-                    n_entities += msp_entities
+                    report.layouts.append(name)
+                    report.entities += count
+                if (index == len(wanted) and not written and fallback
+                        and all(n != "Model" for n, _l, _d in wanted)):
+                    # AUTO promises a page wherever there is one to give.
+                    _LOG.info("%s: paper space gave nothing; trying model "
+                              "space", source.name)
+                    wanted.append(("Model", doc.modelspace(), None))
 
             if not written:
-                detail = (
-                    "; ".join(skipped_layouts) if skipped_layouts
-                    else "no layouts matched"
-                )
+                detail = "; ".join(skipped) if skipped else "no layouts matched"
                 hint = ""
                 if spec.layouts.lower() in ("paper", "paperspace"):
                     # By far the most common cause, and the fix is one
-                    # setting -- so say so rather than leaving the user to
-                    # infer it from an empty-layout message.
+                    # setting, so say so.
                     hint = (
                         "  This drawing's content is almost certainly in "
                         "MODEL space: the paper space layout is empty. "
@@ -3417,21 +3333,122 @@ class EzdxfBackend(Backend):
                     f"{detail}.{hint}"
                     f"{self._empty_census(doc)}"
                 )
-            if skipped_layouts:
-                _LOG.info(
-                    "%s: skipped %d of %d layout(s): %s",
-                    source.name,
-                    len(skipped_layouts),
-                    attempted,
-                    ", ".join(skipped_layouts),
-                )
-            for note in outlier_notes:
-                _LOG.warning("%s: %s", source.name, note)
+            if skipped:
+                _LOG.debug("%s: skipped layout(s): %s", source.name,
+                           ", ".join(skipped))
         finally:
             # Explicit teardown; see the memory note in the docstring.
             del doc
             gc.collect()
-        return written, n_entities
+        return written, report.entities
+
+    def _draw_page(self, doc, name, layout_obj, dxf_layout, spec, cfg,
+                   mm_per_unit, report, *, title: str, tell=None) -> bytes:
+        """Draw one layout and return it as a finished one-page PDF."""
+        import dwg2pdf_render as render
+
+        backend, texts = render.draw_layout(
+            doc, layout_obj, cfg, report,
+            want_text=spec.ocr != "off", hidden_lines=spec.hidden_lines,
+            tell=tell)
+        box = backend.player().bbox()
+        if not box.has_data:
+            raise ValueError("empty bounding box")
+        page, settings, how = self._choose_page(
+            doc, spec, box, dxf_layout, mm_per_unit, name != "Model")
+        render_box = box
+        # Leave strays out only when the whole drawing is not a sheet as it
+        # stands: a recognised border has no strays.
+        if spec.trim_outliers and how.startswith("fitted"):
+            smaller, note = render.trimmed_box(backend, spec.outlier_factor)
+            if smaller is not None:
+                render_box = smaller
+                page, settings, how = self._choose_page(
+                    doc, spec, smaller, dxf_layout, mm_per_unit,
+                    name != "Model")
+                report.note("%s: %s" % (name, note))
+        report.page_sizes.append(how)
+        _LOG.debug("%s: page %s", title, how)
+        report.text_items += len(texts)
+        data = render.finish_page(
+            backend, texts, page, settings, render_box,
+            title=title, dpi=spec.raster_dpi)
+        if render.page_is_blank(data):
+            report.problem("%s: the page is blank" % name)
+        return data
+
+    @classmethod
+    def _choose_page(cls, doc, spec, box, dxf_layout, mm_per_unit,
+                     is_sheet: bool):
+        """Decide the page: named size, detected sheet, or fitted.
+
+        Returns
+        -------
+        tuple
+            ``(Page, Settings, explanation)``.
+        """
+        from ezdxf.addons.drawing import layout as dwg_layout
+
+        import dwg2pdf_render as render
+
+        width, height = float(box.size.x), float(box.size.y)
+        paper = spec.paper.upper()
+        if paper == "AUTO" and spec.scale == 0.0:
+            units = [(mm_per_unit, {25.4: "in", 1.0: "mm", 304.8: "ft",
+                                    10.0: "cm", 1000.0: "m"}.get(
+                                        mm_per_unit, "units"))]
+            # Only when nothing in the file declares the unit is the other
+            # common one worth a try: an undeclared metric sheet is 841 mm
+            # wide, not 841 inches.
+            if (spec.units.lower() == "auto"
+                    and not int(doc.header.get("$INSUNITS", 0) or 0)):
+                units += [(u, n) for u, n in ((25.4, "in"), (1.0, "mm"))
+                          if u != mm_per_unit]
+            scales = [1]
+            if not is_sheet:
+                dimscale = float(doc.header.get("$DIMSCALE", 0) or 0)
+                scales += [dimscale] if dimscale > 0 else []
+                scales += render.SCALE_LADDER
+            sheets = {k: v for k, v in PAPER_SIZES_MM.items()
+                      if v[0] > 0 and k not in ("LETTER", "TABLOID")}
+            found = render.match_sheet(width, height, sheets, units[:1],
+                                       scales)
+            if not found and len(units) > 1:
+                # A guessed unit proves nothing by itself, so it must meet a
+                # sheet of its own system: millimetres an A size, inches an
+                # ANSI or ARCH size.  121731_04_A, a sheet with a 3-D model
+                # beside it, otherwise passes for a metric ANSI C.
+                other = {k: v for k, v in sheets.items()
+                         if k.startswith(("ANSI", "ARCH"))
+                         == (units[1][1] == "in")}
+                found = render.match_sheet(width, height, other, units[1:],
+                                           [1])
+            if found:
+                name, page_w, page_h, per_unit, why = found
+                fits = (width * per_unit <= page_w + 0.5
+                        and height * per_unit <= page_h + 0.5)
+                page = dwg_layout.Page(page_w, page_h, dwg_layout.Units.mm,
+                                       dwg_layout.Margins.all(0))
+                settings = dwg_layout.Settings(
+                    fit_page=not fits, scale=per_unit,
+                    min_stroke_width=0.05, fixed_stroke_width=0.15)
+                return page, settings, "%s %.0f x %.0f mm (%s)" % (
+                    name, page_w, page_h, why)
+        if paper in ("AUTO", "FIT"):
+            page, settings = cls._build_page(
+                dataclasses.replace(spec, paper="FIT"), None, mm_per_unit)
+            return page, settings, "fitted to %.4g x %.4g drawing units" % (
+                width, height)
+        # A named sheet.  Orientation follows the drawing unless it was set.
+        landscape = spec.landscape
+        if spec.orientation == "auto" and not spec.landscape:
+            landscape = width > height
+        elif spec.orientation in ("landscape", "portrait"):
+            landscape = spec.orientation == "landscape"
+        chosen = dataclasses.replace(spec, landscape=landscape)
+        page, settings = cls._build_page(chosen, dxf_layout, mm_per_unit)
+        return page, settings, "%s %.0f x %.0f mm (chosen)" % (
+            paper, page.width, page.height)
 
 
 def source_layouts(doc) -> list[str]:
@@ -3461,6 +3478,12 @@ class _DwgViaDxfBackend(Backend):
     reads_dwg = True
     parallel_safe = True
 
+    def __init__(self, timeout: float = 300.0) -> None:
+        super().__init__(timeout)
+        #: What the decoding step itself could not carry over.
+        self.decode_problems: list[str] = []
+        self.decode_notes: list[str] = []
+
     def _dwg_to_dxf(self, source: Path, work_dir: Path) -> Path:
         """Convert one DWG to DXF inside *work_dir*.  Subclass hook."""
         raise NotImplementedError
@@ -3468,10 +3491,18 @@ class _DwgViaDxfBackend(Backend):
     def _convert_impl(
         self, source: Path, out_dir: Path, spec: PageSpec
     ) -> tuple[list[Path], int]:
+        import dwg2pdf_render as render
+
         renderer = EzdxfBackend(timeout=self.timeout)
         if source.suffix.lower() == ".dxf":
             # Nothing to convert; hand it straight to the renderer.
-            return renderer._convert_impl(source, out_dir, spec)
+            try:
+                return renderer._convert_impl(source, out_dir, spec)
+            finally:
+                self.report = renderer.report
+
+        self.tell("decoding", 0.02)
+        renderer.saved_views = render.r12_saved_views(source)
 
         with tempfile.TemporaryDirectory(prefix="dwg2pdf_") as tmp:
             work = Path(tmp)
@@ -3485,7 +3516,15 @@ class _DwgViaDxfBackend(Backend):
             staged = work / (source.stem + ".dxf")
             if dxf_path != staged:
                 dxf_path.replace(staged)
-            return renderer._convert_impl(staged, out_dir, spec)
+            try:
+                return renderer._convert_impl(staged, out_dir, spec)
+            finally:
+                self.report = renderer.report
+                if self.report is not None:
+                    for text in self.decode_problems:
+                        self.report.problem(text)
+                    for text in self.decode_notes:
+                        self.report.note(text)
 
 
 # %% 4. ODA File Converter + ezdxf
@@ -3809,6 +3848,84 @@ class LibreDwgEzdxfBackend(_DwgViaDxfBackend):
         return target
 
 
+# %% 6. ezdwg + ezdxf
+# ---------------------------------------------------------------------------
+# 6. ezdwg + ezdxf
+# ---------------------------------------------------------------------------
+class EzdwgEzdxfBackend(_DwgViaDxfBackend):
+    """DWG -> DXF with the ``ezdwg`` package, then render with ezdxf.
+
+    An independent DWG reader (MIT licence) that installs with pip on
+    Windows and Linux and needs no separate program.  It is the second
+    opinion: it opened all 105 example drawings, one of which LibreDWG
+    cannot read, but its own DXF export scatters text out of block
+    definitions over the page and leaves some block references out.
+
+    R11/R12
+        The drawing is rebuilt as an R2000 DWG, and LibreDWG turns that into
+        DXF.  Sheet and model stay apart, and on the four drawings compared
+        the object counts equal those of the direct route.
+    R13 and newer
+        ezdwg writes the DXF itself, model space only.  The result is always
+        marked as partial, because paper space is not in it.
+    """
+
+    name = "ezdwg+ezdxf"
+    rank = 7
+
+    @classmethod
+    def available(cls) -> bool:
+        try:
+            import ezdwg  # noqa: F401
+        except Exception:                       # noqa: BLE001
+            return False
+        return EzdxfBackend.available()
+
+    @classmethod
+    def describe(cls) -> str:
+        try:
+            from importlib.metadata import version
+
+            import ezdwg  # noqa: F401
+            return "ezdwg %s (Python package) + ezdxf" % version("ezdwg")
+        except Exception:                       # noqa: BLE001
+            return "ezdwg (not installed: pip install ezdwg)"
+
+    def _dwg_to_dxf(self, source: Path, work_dir: Path) -> Path:
+        import ezdwg
+
+        target = work_dir / "ezdwg.dxf"
+        with source.open("rb") as handle:
+            release = handle.read(6)
+        dwg2dxf = LibreDwgEzdxfBackend._exe()
+        if release == b"AC1009" and dwg2dxf is not None:
+            rebuilt = work_dir / "rebuilt.dwg"
+            told = ezdwg.raw.convert_pre_r13_dwg(str(source), str(rebuilt))
+            self.decode_notes.append("rebuilt from R11/R12 by ezdwg")
+            # Views are put back by dwg2pdf_render, so they are not missing.
+            for what, count in dict(told.get("skipped") or {}).items():
+                if "VIEWPORT" not in what:
+                    self.decode_notes.append("%d x %s" % (count, what))
+            for what, count in dict(told.get("partial") or {}).items():
+                self.decode_notes.append("%d x %s" % (count, what))
+            proc = _run([dwg2dxf, "-y", "-o", str(target), str(rebuilt)],
+                        timeout=self.timeout)
+            if target.is_file():
+                return target
+            _LOG.debug("rebuilt drawing not readable (rc=%d): %s",
+                       proc.returncode, proc.stderr.strip()[:300])
+        done = ezdwg.to_dxf(str(source), str(target), modelspace_only=True)
+        self.decode_problems.append(
+            "read with ezdwg's own export: model space only")
+        if done.skipped_entities:
+            self.decode_problems.append(
+                "%d object(s) not exported: %s" % (
+                    done.skipped_entities, ", ".join(
+                        "%s %d" % kv for kv in
+                        sorted(done.skipped_by_type.items()))))
+        return target
+
+
 # %% 2. QCAD Professional dwg2pdf
 # ---------------------------------------------------------------------------
 # 2. QCAD Professional dwg2pdf
@@ -3979,7 +4096,15 @@ class AcCoreConsoleBackend(Backend):
     #: "script" writes the old fixed-order .scr.  The default changed in
     #: 0.5.0 because the prompt sequence is not fixed -- see
     #: :data:`_PROMPT_ANSWERS`.
-    mode: str = "prompt"
+    #:
+    #: "lisp" (default since 0.6.0) runs a program inside AutoCAD instead, so
+    #: that no prompt has to be answered from outside; see
+    #: :mod:`dwg2pdf_autocad`.
+    mode: str = "lisp"
+
+    #: Path of accoreconsole.exe, from ``--accoreconsole``.
+    exe_override: Optional[str] = None
+
     #: Floor for one calibration attempt, in seconds.  The per-drawing
     #: --timeout is divided across the candidates (0.4.2), but an attempt
     #: short enough to time out mid-plot would fail every candidate and
@@ -4156,7 +4281,8 @@ class AcCoreConsoleBackend(Backend):
            is rejected outright rather than used as a last resort: it cannot
            plot at all, so it is not a fallback, it is a guaranteed failure.
         """
-        found = _find_tool("accoreconsole")
+        found = Path(cls.exe_override) if cls.exe_override and Path(
+            cls.exe_override).is_file() else _find_tool("accoreconsole")
         if found is not None and is_trueview(found):
             return None
         return found
@@ -4310,7 +4436,11 @@ class AcCoreConsoleBackend(Backend):
         """
         with tempfile.TemporaryDirectory(prefix="dwg2pdf_scr_") as tmp:
             script = Path(tmp) / "export.scr"
-            script.write_text(script_text, encoding="ascii", errors="replace")
+            # AutoCAD reads scripts in the system's own encoding; a folder
+            # name with an accent would be lost in plain ASCII.
+            script.write_text(
+                script_text, errors="replace",
+                encoding="mbcs" if os.name == "nt" else "utf-8")
             args = [exe, "/i", str(source), "/s", str(script)]
             if cls.language:
                 args += ["/l", cls.language]
@@ -5070,6 +5200,36 @@ class AcCoreConsoleBackend(Backend):
             _LOG.error("%s", cls._calibration_error)
         raise RuntimeError(message)
 
+    def _plot_by_lisp(self, exe: Path, source: Path, out_dir: Path,
+                      spec: PageSpec) -> tuple[list[Path], int]:
+        """Plot with the program from :mod:`dwg2pdf_autocad`."""
+        import dwg2pdf_autocad as autocad
+
+        import dwg2pdf_render as render
+
+        with tempfile.TemporaryDirectory(prefix="dwg2pdf_acad_") as tmp:
+            log = Path(tmp) / "plot.log"
+            script = autocad.plot_script(
+                out_dir / source.stem, log, layouts=spec.layouts,
+                paper=spec.paper,
+                orientation="landscape" if spec.landscape
+                else spec.orientation,
+                monochrome=spec.monochrome, device=self.pc3 or self.PC3)
+            self.tell("AutoCAD core console", 0.2)
+            _rc, console = self._run_console(exe, source, script,
+                                             self.timeout)
+            pdfs, sheets, failures, ended = autocad.read_log(log)
+        _LOG.debug("accoreconsole transcript for %s:\n%s", source.name,
+                   console)
+        pdfs = [p for p in pdfs if p.is_file()]
+        if not pdfs:
+            raise RuntimeError(autocad.explain(ended, failures, console))
+        self.report = render.RenderReport(page_sizes=sheets,
+                                          notes=["plotted by AutoCAD"])
+        for text in failures:
+            self.report.problem(text)
+        return pdfs, 0
+
     def _convert_impl(
         self, source: Path, out_dir: Path, spec: PageSpec
     ) -> tuple[list[Path], int]:
@@ -5094,6 +5254,9 @@ class AcCoreConsoleBackend(Backend):
                        rc, console)
             raise RuntimeError(self._failure_message(
                 "(from --accore-script)", console))
+
+        if type(self).mode == "lisp":
+            return self._plot_by_lisp(exe, source, out_dir, spec)
 
         if self._calibration_error:
             # Already proved unusable on this machine; do not spend another
@@ -5412,6 +5575,17 @@ class AcadComBackend(Backend):
         except Exception:  # noqa: BLE001 - nothing running, start our own
             cls._app = win32.DispatchEx("AutoCAD.Application")
             cls._app_was_running = False
+            if HELPER_HOOK is not None:
+                # AutoCAD is not a child of this process, so Skip would leave
+                # it running.  Say which process it is; without that, Skip
+                # still works and AutoCAD stays open.
+                try:
+                    import win32process
+
+                    HELPER_HOOK(win32process.GetWindowThreadProcessId(
+                        int(cls._app.HWND))[1])
+                except Exception as exc:            # noqa: BLE001
+                    _LOG.debug("AutoCAD's process number is unknown: %s", exc)
             # A cold AutoCAD 2025 takes tens of seconds to become willing to
             # talk, and talking to it early is the OTHER cause of "Invalid
             # execution context".  Wait for Autodesk's own readiness flag
@@ -6037,6 +6211,7 @@ BACKEND_CLASSES: tuple[type[Backend], ...] = (
     TrueViewBackend,
     OdaEzdxfBackend,
     LibreDwgEzdxfBackend,
+    EzdwgEzdxfBackend,
     EzdxfBackend,
     ImageBackend,
 )
@@ -6061,11 +6236,14 @@ BACKEND_SETTING_KEYS: dict[str, tuple[str, ...]] = {
     # it silently reverts to its default in every worker, which is how a
     # whole run can use settings nobody selected.
     "accoreconsole": ("PC3", "pc3", "language", "script_override",
-                      "command", "CALIBRATE", "mode",
+                      "command", "CALIBRATE", "mode", "exe_override",
                       "_device",          # 0.5.2 --acad-device
                       "PROBE_TIMEOUT"),   # 0.5.2 --acad-probe-timeout
     "acad-com": ("PC3", "pc3", "window_mode", "attach", "recycle_after"),
     "oda+ezdxf": ("exe_override",),       # 0.5.2 --oda-exe
+    # 0.6.0: neither of these used to cross into a worker, so every parallel
+    # run converted images with the built-in settings.
+    "image": ("MAX_OUTPUT_DPI", "lossless_images"),
 }
 
 
@@ -6613,7 +6791,7 @@ def _convert_task(
     if skip_existing and _already_done(source, out_dir):
         return ConversionResult(
             source=source,
-            outputs=sorted(out_dir.glob(f"{source.stem}*.pdf")),
+            outputs=existing_outputs(source, out_dir),
             backend=backend_names[0] if backend_names else "",
             status="skipped",
             message="output already present and newer than the drawing",
@@ -6631,12 +6809,13 @@ def _convert_task(
                 message=("this is an image file and converting images needs "
                          "Pillow: pip install pillow"),
             ).as_row()
-        return ImageBackend(timeout=timeout).convert(
-            source, out_dir, spec
-        ).as_row()
+        return _add_text(ImageBackend(timeout=timeout).convert(
+            source, out_dir, spec), spec).as_row()
 
     attempts: list[str] = []
     last: Optional[ConversionResult] = None
+    best: Optional[tuple[ConversionResult, list[tuple[Path, bytes]]]] = None
+    drew_dxf = False
 
     for index, name in enumerate(backend_names):
         cls = BACKENDS_BY_NAME.get(name)
@@ -6646,6 +6825,13 @@ def _convert_task(
         # burn an attempt and a confusing error message on it.
         if source.suffix.lower() == ".dwg" and not cls.reads_dwg:
             continue
+        # A DXF needs no decoder, so every "decode, then draw" engine would
+        # do exactly the same work again.
+        if source.suffix.lower() == ".dxf" and drew_dxf and issubclass(
+                cls, (EzdxfBackend, _DwgViaDxfBackend)):
+            continue
+        drew_dxf = drew_dxf or issubclass(
+            cls, (EzdxfBackend, _DwgViaDxfBackend))
 
         # 0.5.2: logged BEFORE the attempt, not only on completion.
         #
@@ -6657,7 +6843,17 @@ def _convert_task(
         # One line, emitted first, would have answered it immediately.
         _LOG.debug("starting %s with %s (attempt %d of %d)",
                    source.name, name, index + 1, len(backend_names))
+        Backend.tell("trying " + name, 0.0)
         result = cls(timeout=timeout).convert(source, out_dir, spec)
+        if result.status == "partial":
+            # Keep the page, and let the next engine try to do better.  Its
+            # files are taken aside, because the next engine writes the same
+            # names.
+            attempts.append(f"{name}: {'; '.join(result.problems)}")
+            if best is None or result.score > best[0].score:
+                best = (result, [(p, p.read_bytes()) for p in result.outputs])
+            last = result
+            continue
         if result.status == "ok":
             if index > 0:
                 # Record the whole trail, not just the winner.
@@ -6665,10 +6861,22 @@ def _convert_task(
                     f"{result.message} [fell back to {name} after: "
                     f"{'; '.join(attempts)}]"
                 )
-            return result.as_row()
+            return _add_text(result, spec).as_row()
 
         attempts.append(f"{name}: {result.message}")
         last = result
+
+    if best is not None:
+        result, files = best
+        for extra in existing_outputs(source, out_dir):
+            if extra not in [p for p, _d in files] and extra in (
+                    last.outputs if last else ()):
+                extra.unlink(missing_ok=True)
+        for path, data in files:
+            path.write_bytes(data)
+        result.message = "%s [incomplete; tried: %s]" % (
+            result.message, " | ".join(attempts))
+        return _add_text(result, spec).as_row()
 
     if last is None:
         return ConversionResult(
@@ -6679,6 +6887,28 @@ def _convert_task(
 
     last.message = " | ".join(attempts)
     return last.as_row()
+
+
+def _add_text(result: ConversionResult, spec: PageSpec) -> ConversionResult:
+    """Make the finished pages searchable, if they are not already."""
+    if spec.ocr == "off" or not result.outputs:
+        return result
+    import dwg2pdf_ocr as ocr
+
+    said = [result.text] if result.text else []
+    if spec.ocr == "auto" and result.text:
+        # Drawn here, so every string of the drawing is already on the page.
+        return result
+    for number, path in enumerate(result.outputs):
+        told = ocr.add_ocr(
+            path, spec.ocr, engine=spec.ocr_engine, lang=spec.ocr_lang,
+            gpu=spec.gpu,
+            tell=lambda f, n=number: Backend.tell(
+                "reading text", 0.90 + 0.09 * (n + f) / len(result.outputs)))
+        if told and told not in said:
+            said.append(told)
+    result.text = "; ".join(said)
+    return result
 
 
 def split_chain_for_parallel(
@@ -6726,6 +6956,22 @@ def split_chain_for_parallel(
     return prefix, len(prefix) < len(chain)
 
 
+def existing_outputs(source: Path, out_dir: Path) -> list[Path]:
+    """The PDFs in *out_dir* that belong to *source*.
+
+    ``name.pdf`` or ``name__layout.pdf``, and nothing else.  Until 0.6.0 this
+    was the pattern ``name*.pdf``, so with ``s001-2a.pdf`` already there the
+    drawing ``s001`` counted as converted and was never touched.
+    """
+    if not out_dir.is_dir():
+        return []
+    stem = source.stem
+    return sorted(
+        p for p in out_dir.iterdir()
+        if p.suffix.lower() == ".pdf"
+        and (p.stem == stem or p.stem.startswith(stem + "__")))
+
+
 def _already_done(source: Path, out_dir: Path) -> bool:
     """True if this drawing already has a usable, up-to-date PDF.
 
@@ -6743,7 +6989,7 @@ def _already_done(source: Path, out_dir: Path) -> bool:
         source_mtime = source.stat().st_mtime
     except OSError:
         return False
-    for candidate in out_dir.glob(f"{source.stem}*.pdf"):
+    for candidate in existing_outputs(source, out_dir):
         try:
             stat = candidate.stat()
         except OSError:
@@ -6773,6 +7019,10 @@ def run_batch(
     report_memory: bool = False,
     progress: Optional[Callable[[int, int, dict[str, Any]], None]] = None,
     should_cancel: Optional[Callable[[], bool]] = None,
+    control: Any = None,
+    events: Optional[Callable[[dict[str, Any]], None]] = None,
+    retry_set_aside: bool = True,
+    autocad_workers: int = 2,
 ) -> list[dict[str, Any]]:
     """Convert a whole drawing set.
 
@@ -6798,35 +7048,28 @@ def run_batch(
     skip_existing : bool
         Resume mode: leave already-converted sheets alone.
     recycle_after : int
-        ``max_tasks_per_child`` for the pool.  **Off by default, and that is
-        deliberate.**
-
-        It bounds resident memory -- ezdxf holds a whole drawing as a Python
-        object graph, so a worker that has done hundreds of large sheets
-        keeps a high-water heap.  But on Windows the pool must use the
-        'spawn' start method, where every recycled worker **re-imports the
-        entry module**; launched from the GUI that means re-importing Qt.
-        Worse, all workers hit the limit at the same drawing and respawn
-        together: with 4 workers and N=25 that lands exactly on drawing 100,
-        and the run appears to freeze.
-
-        Measured here with a Qt-importing entry module under spawn: 24
-        trivial tasks took 1.2 s with recycling off and did not finish in two
-        minutes with it on.
-
-        Memory is already bounded per drawing -- each ``_convert_impl`` drops
-        its ``Drawing`` and runs the collector before returning -- so leave
-        this off unless you have measured a leak.
+        Replace a worker after this many drawings; 0 = only when it holds
+        more than 1.5 GB (:data:`dwg2pdf_runner.WORKER_MEMORY_MB`).
     dry_run : bool
         List what would happen and touch nothing.
     report_memory : bool
         Log this process's RSS every ten completions.
     should_cancel : callable, optional
-        Consulted before each drawing and between passes.  Returning True
-        stops the run and returns the rows completed so far, so a
-        cancelled run still reports and still merges.  Drawings already
-        in flight are allowed to finish -- killing a worker mid-plot can
-        leave a half-written PDF where a deliverable should be.
+        Consulted ten times a second.  Returning True stops the run at once
+        and returns the rows completed so far, so a cancelled run still
+        reports and still merges.  A finished PDF is moved into place in one
+        step, so nothing half-written is left behind.
+    control : dwg2pdf_runner.BatchControl, optional
+        Skip, retry, cancel and change the number of workers while running.
+    events : callable, optional
+        Called with a dict for everything that happens to a drawing:
+        ``kind`` is started, stage, later, set-aside, retrying, finished or
+        pass.  This is what the progress bars are drawn from.
+    retry_set_aside : bool
+        Give drawings that were skipped or ran out of time a second try, with
+        four times the limit, after all others.
+    autocad_workers : int
+        How many AutoCAD core consoles may run at once.
     progress : callable, optional
         Called as ``progress(done, total, row)`` after each file.
 
@@ -6844,12 +7087,9 @@ def run_batch(
     CPU-bound C extensions, and because a crash in one worker then cannot take
     the run down.
 
-    **Why not GPU.**  There is no GPU work in this pipeline.  DXF-to-PDF is a
-    vector-to-vector transform: parse an entity graph, emit path operators.
-    It is branch-heavy pointer chasing with no dense arithmetic kernel, so a
-    GPU has nothing to do.  The only step in the neighbourhood that *would*
-    suit one is rasterising a PDF to images afterwards, which is not what this
-    module produces.  Scale this by cores, not by cards.
+    **GPU.**  Drawing a DXF is walking through a list of objects and writing
+    path operators; there is no arithmetic for a graphics card to take over.
+    OCR is the exception, see :mod:`dwg2pdf_ocr`.
     """
     total = len(sources)
     if total == 0:
@@ -6863,7 +7103,6 @@ def run_batch(
     # backend may be reached on any drawing.
     backend_cls = backend_chain[0]
     chain_names = [c.name for c in backend_chain]
-    chain_parallel_safe = all(c.parallel_safe for c in backend_chain)
 
     # Once, HERE, in the parent.  A spawned worker re-imports this module
     # and so gets its own warn-once flag -- which is how a 4-worker run
@@ -6871,31 +7110,8 @@ def run_batch(
     if any(c is LibreDwgEzdxfBackend for c in backend_chain):
         check_decoder()
 
-    # -- decide worker count ------------------------------------------------
-    # A chain that is not wholly parallel-safe is handled in two passes
-    # rather than by dropping the whole run to one worker; see
-    # split_chain_for_parallel for why.
-    parallel_prefix, needs_serial_pass = split_chain_for_parallel(backend_chain)
-    if not parallel_prefix:
-        if workers not in (0, 1):
-            _LOG.warning(
-                "%s cannot run concurrently and leads the chain; "
-                "running serially",
-                backend_chain[0].name,
-            )
-        workers = 1
-    elif needs_serial_pass and workers != 1:
-        _LOG.info(
-            "chain is %s; %s cannot run concurrently, so pass 1 runs "
-            "%s in parallel and only the failures are retried serially "
-            "against the full chain",
-            " -> ".join(chain_names),
-            ", ".join(c.name for c in backend_chain
-                      if not c.parallel_safe),
-            " -> ".join(c.name for c in parallel_prefix),
-        )
     if workers <= 0:
-        workers = max(1, min(os.cpu_count() or 1, 8))
+        workers = max(1, min(os.cpu_count() or 1, 16))
 
     _LOG.info(
         "%d drawing(s), backend chain %s, %d worker(s), output -> %s",
@@ -6929,151 +7145,48 @@ def run_batch(
     # Captured HERE, in the parent, after main() has applied the CLI flags.
     settings = backend_settings()
     rows: list[dict[str, Any]] = []
-    done = 0
 
-    if workers == 1:
-        # Serial path.  Deliberately not a 1-worker pool: it keeps tracebacks
-        # readable and makes Ctrl-C behave, which matters when a GUI backend
-        # has gone wrong and you want to stop it.
+    def finished(row: dict[str, Any]) -> None:
+        """One drawing has its final result."""
+        rows.append(row)
+        _log_row(row, len(rows), total)
+        if progress:
+            progress(len(rows), total, row)
+        if report_memory and len(rows) % 10 == 0:
+            _log_memory()
+
+    if os.environ.get("DWG2PDF_IN_PROCESS"):
+        # For debugging only: everything here, one after the other, with
+        # readable tracebacks.  Skip and the time limit have no effect.
         for source_str, out_dir_str in jobs:
-            # BEFORE the conversion, not after: Cancel should not start
-            # one more drawing.
             if should_cancel and should_cancel():
-                _LOG.info("cancelled after %d of %d drawing(s)", done, total)
-                return rows
-            row = _convert_task(
-                source_str, out_dir_str, chain_names, spec_dict, timeout,
-                skip_existing, settings,
-            )
-            rows.append(row)
-            done += 1
-            _log_row(row, done, total)
-            if progress:
-                progress(done, total, row)
-            if report_memory and done % 10 == 0:
-                _log_memory()
-    else:
-        # ProcessPoolExecutor gained max_tasks_per_child in Python 3.11; guard
-        # it so the module still runs on 3.10.
-        # See the long note in dwg2pdf_gui.ConversionWorker._run_parallel:
-        # max_tasks_per_child silently forces the 'spawn' start method (and
-        # is rejected outright by 'fork'), which makes every worker
-        # re-import the entry module.  The context is therefore chosen here
-        # rather than inherited.
-        import multiprocessing
-
-        pool_kwargs: dict[str, Any] = {"max_workers": workers}
-        if os.name == "nt":
-            pool_kwargs["mp_context"] = multiprocessing.get_context("spawn")
-            if sys.version_info >= (3, 11) and recycle_after > 0:
-                pool_kwargs["max_tasks_per_child"] = recycle_after
-        else:
-            pool_kwargs["mp_context"] = multiprocessing.get_context("fork")
-            if recycle_after > 0:
-                _LOG.debug(
-                    "worker recycling is Windows-only; using 'fork' here"
-                )
-
-        with ProcessPoolExecutor(**pool_kwargs) as pool:
-            pass1_names = [c.name for c in parallel_prefix] or chain_names
-            futures = {
-                pool.submit(
-                    _convert_task,
-                    source_str,
-                    out_dir_str,
-                    pass1_names,
-                    spec_dict,
-                    timeout,
-                    skip_existing,
-                    settings,
-                ): source_str
-                for source_str, out_dir_str in jobs
-            }
-            cancelled = False
-            for future in as_completed(futures):
-                # Cancel what has not STARTED; in-flight drawings are let
-                # finish.  Killing a worker mid-plot can leave a
-                # half-written PDF where a deliverable should be, and the
-                # wait is one drawing, not the run.
-                if not cancelled and should_cancel and should_cancel():
-                    cancelled = True
-                    pending = sum(1 for f in futures if f.cancel())
-                    _LOG.info(
-                        "cancelling: %d drawing(s) not started were "
-                        "dropped; letting in-flight drawings finish",
-                        pending)
-                if future.cancelled():
-                    continue
-                source_str = futures[future]
-                try:
-                    row = future.result()
-                except Exception as exc:  # worker died outright
-                    row = ConversionResult(
-                        source=Path(source_str),
-                        backend=backend_cls.name,
-                        status="failed",
-                        message=f"worker process failed: {type(exc).__name__}: {exc}",
-                    ).as_row()
-                if (needs_serial_pass and row["status"] == "failed"):
-                    # Not a verdict yet: the serial-only backends have not
-                    # been tried.  Calling this "failed" mid-run reads as
-                    # final and is the single most misleading thing a
-                    # two-pass run can print.
-                    row["status"] = "retry-pending"
-                rows.append(row)
-                done += 1
-                _log_row(row, done, total)
-                if progress:
-                    progress(done, total, row)
-                if report_memory and done % 10 == 0:
-                    _log_memory()
-
-    # -- pass 2: retry failures serially against the full chain ------------
-    # Checked between the passes as well: cancelling during pass 1 and then
-    # sitting through a serial AutoCAD retry is not what Cancel means.
-    if should_cancel and should_cancel():
-        _LOG.info("cancelled before pass 2; %d drawing(s) completed",
-                  len(rows))
-        for row in rows:
-            if row["status"] == "retry-pending":
-                row["status"] = "cancelled"
-        order = {str(p): i for i, p in enumerate(sources)}
-        rows.sort(key=lambda r: order.get(r["source"], 0))
+                break
+            finished(_convert_task(source_str, out_dir_str, chain_names,
+                                   spec_dict, timeout, skip_existing,
+                                   settings))
         return rows
 
-    if needs_serial_pass and workers > 1:
-        retry = [r for r in rows if r["status"] == "retry-pending"]
-        if retry:
-            _LOG.info(
-                "pass 2: retrying %d failed drawing(s) serially against "
-                "the full chain (%s)",
-                len(retry), " -> ".join(chain_names),
-            )
-            by_source = {r["source"]: r for r in rows}
-            for index, row in enumerate(retry, 1):
-                if should_cancel and should_cancel():
-                    _LOG.info("cancelled during pass 2 after %d of %d",
-                              index - 1, len(retry))
-                    break
-                source = Path(row["source"])
-                out_dir = plan_output(source, in_root, out_root, flat)
-                new_row = _convert_task(
-                    str(source), str(out_dir), chain_names, spec_dict,
-                    timeout, skip_existing, settings,
-                )
-                by_source[row["source"]] = new_row
-                _log_row(new_row, index, len(retry))
-                if progress:
-                    progress(done, total, new_row)
-            rows = list(by_source.values())
-        for row in rows:
-            if row["status"] == "retry-pending":
-                row["status"] = "failed"
+    import dwg2pdf_runner as runner
 
-    # Restore input order; as_completed returns them scrambled.
-    order = {str(p): i for i, p in enumerate(sources)}
-    rows.sort(key=lambda r: order.get(r["source"], 0))
-    return rows
+    batch = runner.Batch(
+        [runner.Job(source=src, out_dir=dst, index=i, limit=timeout)
+         for i, (src, dst) in enumerate(jobs)],
+        runner.plan_passes(backend_chain, workers, autocad_workers),
+        {"spec": spec_dict, "settings": settings,
+         "skip_existing": skip_existing,
+         "empty_row": ConversionResult(source=Path()).as_row()},
+        timeout=timeout, control=control, on_event=events, on_row=finished,
+        should_cancel=should_cancel, retry_set_aside=retry_set_aside,
+        recycle_after=recycle_after)
+    by_index = batch.run()
+    if len(by_index) < total:
+        _LOG.info("cancelled: %d of %d drawing(s) finished", len(by_index),
+                  total)
+    left = runner.write_set_aside(rows, out_root)
+    if left is not None:
+        _LOG.warning("the drawings still to do are listed in %s", left)
+    # Input order, whatever order they finished in.
+    return [by_index[i] for i in sorted(by_index)]
 
 
 def _log_row(row: dict[str, Any], done: int, total: int) -> None:
@@ -7086,8 +7199,11 @@ def _log_row(row: dict[str, Any], done: int, total: int) -> None:
             "[%d/%d] %s -- pass 1 could not convert it; queued for the "
             "serial retry with the full engine chain", done, total, name,
         )
+    elif row["status"] == "partial":
+        _LOG.warning("[%d/%d] %s -> %s (%.1fs) INCOMPLETE: %s", done, total,
+                     name, row["message"], row["seconds"], row["problems"])
     elif row["status"] == "skipped":
-        _LOG.info("[%d/%d] %s -- skipped", done, total, name)
+        _LOG.info("[%d/%d] %s -- already converted", done, total, name)
     else:
         _LOG.error("[%d/%d] %s -- %s: %s", done, total, name, row["status"], row["message"])
 
@@ -7121,10 +7237,10 @@ def write_manifest(rows: Sequence[dict[str, Any]], out_root: Path, spec: PageSpe
     csv_path = out_root / "manifest.csv"
     json_path = out_root / "manifest.json"
 
-    fields = ["source", "outputs", "n_outputs", "backend", "status", "seconds",
-              "entity_count", "message"]
+    fields = list(ConversionResult(source=Path()).as_row())
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer = csv.DictWriter(handle, fieldnames=fields,
+                                extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -7153,7 +7269,8 @@ def summarise(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
         ``pdfs``, ``seconds``.
     """
     counts = {"total": len(rows), "ok": 0, "skipped": 0, "failed": 0,
-              "dry_run": 0, "retry_pending": 0}
+              "dry_run": 0, "retry_pending": 0, "partial": 0,
+              "set_aside": 0, "cancelled": 0}
     pdfs = 0
     seconds = 0.0
     for row in rows:
@@ -7211,7 +7328,7 @@ def _merge_entries(rows: Sequence[dict[str, Any]],
     """
     entries: list[tuple[Path, Path, list[Path]]] = []
     for row in rows:
-        if row["status"] != "ok":
+        if row["status"] not in ("ok", "partial", "skipped"):
             continue
         pdfs = [Path(c) for c in str(row["outputs"]).split(";") if c]
         if not pdfs:
@@ -7416,6 +7533,20 @@ def merge_pdfs(rows: Sequence[dict[str, Any]], target: Path,
 # ===========================================================================
 # Command-line interface
 # ===========================================================================
+def _resolution(text: str) -> int:
+    """``--resolution``: 'vector' is 0, a number is itself."""
+    if text.strip().lower() in ("vector", "0"):
+        return 0
+    try:
+        value = int(float(text))
+    except ValueError:
+        value = -1
+    if not 50 <= value <= 2400:
+        raise argparse.ArgumentTypeError(
+            "%r: use 'vector' or a number from 50 to 2400" % text)
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the argument parser.
 
@@ -7478,13 +7609,10 @@ def build_parser() -> argparse.ArgumentParser:
              "nobody wants in the set. .emf/.wmf need Windows",
     )
     group.add_argument(
-        "--image-max-dpi", type=float, default=200.0, metavar="DPI",
-        help="with --images, the effective resolution kept on the page "
-             "(default 200). Squared and applied to a large sheet, this "
-             "dominates both memory and file size: a 44x34 inch drawing is "
-             "60 MP at 200 dpi and 546 MP at 600. Archival scans are often "
-             "600 dpi and there is nothing to gain by carrying that into a "
-             "PDF nobody plots at 1:1",
+        "--image-max-dpi", type=float, default=0.0, metavar="DPI",
+        help="with --images, reduce images to this resolution at page size "
+             "(default 0: keep every pixel). Memory grows with the square: "
+             "a 44x34 inch sheet is 60 MP at 200 dpi and 546 MP at 600",
     )
     group.add_argument(
         "--image-lossless", action="store_true",
@@ -7493,6 +7621,11 @@ def build_parser() -> argparse.ArgumentParser:
              "large photographic frames as high-quality JPEG, because "
              "storing a scan as PNG can inflate it more than a hundredfold. "
              "Use this when exactness matters more than size",
+    )
+    group.add_argument(
+        "--from-list", type=Path, default=None, metavar="FILE",
+        help="convert the drawings listed in FILE, one path per line; "
+             "dwg2pdf_set_aside.txt in an output folder is such a list",
     )
     group.add_argument(
         "--pattern", default=None,
@@ -7534,11 +7667,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     group = parser.add_argument_group("page setup")
     group.add_argument(
-        "--paper", default="FIT",
+        "--paper", default="AUTO", type=str.upper,
         choices=sorted(PAPER_SIZES_MM),
-        help="paper size; FIT sizes the page to the drawing (default), AUTO "
-             "takes the sheet size from the drawing's own paperspace page "
-             "setup and falls back to FIT when there isn't one",
+        help="AUTO (default) recognises the standard sheet from the "
+             "drawing's border and uses its exact size at the true scale; "
+             "without a border it does the same as FIT, which sizes the page "
+             "to the drawing. Any other value forces that sheet",
+    )
+    group.add_argument(
+        "--orientation", default="auto",
+        choices=("auto", "landscape", "portrait"),
+        help="for a forced sheet size; 'auto' (default) follows the drawing",
+    )
+    group.add_argument(
+        "--resolution", default="vector", metavar="vector|DPI",
+        type=_resolution,
+        help="'vector' (default) keeps drawings as vectors and images at "
+             "every pixel they have. A number turns every page into one "
+             "image at that many dots per inch",
+    )
+    group.add_argument(
+        "--show-hidden-lines", action="store_true",
+        help="draw every line, also in views that ask for hidden lines to be "
+             "removed",
     )
     group.add_argument(
         "--units", default="auto",
@@ -7548,7 +7699,8 @@ def build_parser() -> argparse.ArgumentParser:
              "then falls back to mm. Without this a 44x34 INCH sheet comes "
              "out as a 44x34 mm page (default: auto)",
     )
-    group.add_argument("--landscape", action="store_true", help="landscape orientation")
+    group.add_argument("--landscape", action="store_true",
+                       help="same as --orientation landscape")
     group.add_argument(
         "--max-page-mm", type=float, default=1189.0, metavar="MM",
         help="cap on an auto-sized (--paper FIT) page. A CAD drawing is at "
@@ -7577,13 +7729,32 @@ def build_parser() -> argparse.ArgumentParser:
              "0 means fit to page (default: 0)",
     )
     group.add_argument(
-        "--layouts", default="model",
-        help="'model' (default -- most 2D engineering drawings live there), "
-             "'auto' (paper space only where it carries at least as much of "
-             "the drawing as model space, else model space), 'paper', 'all', "
-             "or an explicit layout name. 'auto' is for a mixed archive; on "
-             "a set whose sheets draw in model space with a title block in "
-             "paper space, 'model' is what you want",
+        "--layouts", default="auto",
+        help="'auto' (default) takes the sheet where there is one and model "
+             "space otherwise, per drawing; 'model', 'paper', 'all', or a "
+             "layout name",
+    )
+    group.add_argument(
+        "--ocr", default="auto", choices=("auto", "off", "all"),
+        help="searchable text. 'auto' (default) writes a drawing's own "
+             "strings, and reads pages that have none (scans, images). "
+             "'all' reads every page as well. 'off' writes no text layer. "
+             "The text is invisible and the picture is never changed",
+    )
+    group.add_argument(
+        "--ocr-engine", default="auto",
+        choices=("auto", "rapidocr", "tesseract"),
+        help="which reader to use for pages without text (default: auto)",
+    )
+    group.add_argument(
+        "--ocr-lang", default="eng", metavar="LANG",
+        help="Tesseract language, e.g. 'eng' or 'eng+deu' (default: eng)",
+    )
+    group.add_argument(
+        "--gpu", default="auto", choices=("auto", "off"),
+        help="'auto' (default) lets OCR use an AMD or nVidia card when the "
+             "matching onnxruntime package is installed. Nothing else here "
+             "can use one",
     )
     group.add_argument(
         "--colour", dest="colour", action="store_true",
@@ -7652,9 +7823,16 @@ def build_parser() -> argparse.ArgumentParser:
              "failures; 'visible' starts it visible and minimised",
     )
     group.add_argument(
-        "--accore-mode", choices=("prompt", "script"), default="prompt",
-        help="how to answer accoreconsole's -PLOT prompts. 'prompt' "
-             "(default) reads each question and replies to THAT question; "
+        "--accoreconsole", default=None, metavar="EXE",
+        help="path of AutoCAD's accoreconsole.exe, if it is not found by "
+             "itself",
+    )
+    group.add_argument(
+        "--accore-mode", choices=("lisp", "prompt", "script"),
+        default="lisp",
+        help="how the AutoCAD core console is driven. 'lisp' (default) runs "
+             "a small program inside AutoCAD that recognises the sheet and "
+             "plots it in one call; 'prompt' reads each question and replies to THAT question; "
              "'script' writes the old fixed-order .scr, which breaks "
              "whenever the prompt set differs (AutoCAD asks 'Enter paper "
              "units' for some devices and not others)",
@@ -7717,21 +7895,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     group.add_argument(
         "--workers", type=int, default=0, metavar="N",
-        help="parallel workers; 0 = min(cpu_count, 8) (default: 0)",
+        help="parallel workers; 0 = one per processor core, at most 16 (default: 0)",
+    )
+    group.add_argument(
+        "--autocad-workers", type=int, default=2, metavar="N",
+        help="how many AutoCAD core consoles may run at once (default 2)",
+    )
+    group.add_argument(
+        "--no-second-try", action="store_true",
+        help="do not try drawings that ran out of time again at the end",
     )
     group.add_argument(
         "--timeout", type=float, default=300.0, metavar="SEC",
-        help="per-drawing time limit (default: 300)",
+        help="time limit for one engine on one drawing (default: 300). A "
+             "drawing past it is stopped and the next engine tries; at the "
+             "end it gets one more try with four times the limit",
     )
     group.add_argument(
         "--recycle-after", type=int, default=0, metavar="N",
-        help="restart each worker process after N drawings. DEFAULT 0 (off) "
-             "-- on Windows the pool uses the 'spawn' start method, so every "
-             "recycled worker re-imports the entry module (and, from the "
-             "GUI, all of Qt). With N workers they all hit the limit at the "
-             "same drawing and respawn together, which looks exactly like a "
-             "freeze. Memory is already bounded per drawing, so leave this "
-             "off unless you have measured a leak",
+        help="replace each worker after N drawings (default 0: only when it "
+             "holds more than 1.5 GB)",
     )
 
     group = parser.add_argument_group("output and diagnostics")
@@ -8030,6 +8213,75 @@ def _print_probe() -> int:
     return 0
 
 
+def spec_from_args(args: argparse.Namespace) -> PageSpec:
+    """The page options of a parsed command line."""
+    return PageSpec(
+        paper=args.paper,
+        units=args.units,
+        landscape=args.landscape,
+        max_page_mm=args.max_page_mm,
+        trim_outliers=args.trim_outliers,
+        outlier_factor=args.outlier_factor,
+        margin_mm=args.margin,
+        scale=args.scale,
+        layouts=args.layouts,
+        monochrome=not args.colour,
+        lineweight_scale=args.lineweight_scale,
+        background=args.background,
+        orientation="landscape" if args.landscape else args.orientation,
+        raster_dpi=args.resolution,
+        hidden_lines=not args.show_hidden_lines,
+        ocr=args.ocr,
+        ocr_engine=args.ocr_engine,
+        ocr_lang=args.ocr_lang,
+        gpu=args.gpu,
+    )
+
+
+def apply_args(args: argparse.Namespace) -> Optional[str]:
+    """Put the engine options of a command line into the backend classes.
+
+    Returns an error text, or ``None``.
+    """
+    ImageBackend.lossless_images = args.image_lossless
+    ImageBackend.MAX_OUTPUT_DPI = max(0.0, args.image_max_dpi)
+    if args.accore_script:
+        try:
+            AcCoreConsoleBackend.script_override = Path(
+                args.accore_script
+            ).read_text(encoding="utf-8")
+            _LOG.info("using AutoCAD script template %s", args.accore_script)
+        except OSError as exc:
+            return f"cannot read --accore-script: {exc}"
+    AcCoreConsoleBackend.language = args.accore_lang or None
+    AcCoreConsoleBackend.command = args.accore_command
+    AcCoreConsoleBackend.CALIBRATE = args.accore_calibrate
+    AcCoreConsoleBackend.mode = args.accore_mode
+    AcCoreConsoleBackend.exe_override = args.accoreconsole or None
+    AcadComBackend.attach = args.acad_attach
+    AcadComBackend.recycle_after = max(0, args.acad_recycle_after)
+    AcadComBackend.window_mode = args.acad_window
+    if args.acad_pc3:
+        # Set the OVERRIDE on both, not the stock default: PC3 stays the
+        # documented stock name so a failure message can still say what was
+        # tried and what the stock name is.
+        AcCoreConsoleBackend.pc3 = args.acad_pc3
+        AcadComBackend.pc3 = args.acad_pc3
+        _LOG.info("AutoCAD plotter configuration: %s", args.acad_pc3)
+
+    AcCoreConsoleBackend.PROBE_TIMEOUT = max(5.0, args.acad_probe_timeout)
+    if args.acad_device:
+        # Pinned, so _calibrate() never runs: _device is the cached winner and
+        # a non-None value is what short-circuits calibration.
+        AcCoreConsoleBackend._device = args.acad_device
+        _LOG.info("accoreconsole plot device pinned to %r "
+                  "(calibration skipped)", args.acad_device)
+    if args.oda_exe:
+        OdaEzdxfBackend.exe_override = args.oda_exe
+        _LOG.info("ODA File Converter: %s", args.oda_exe)
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Entry point.
 
@@ -8056,6 +8308,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.probe:
         return _print_probe()
 
+    if args.from_list:
+        import dwg2pdf_runner as runner
+
+        args.inputs = list(args.inputs) + runner.read_list(args.from_list)
     if not args.inputs:
         parser.error("no input files or directories given (use --probe to "
                      "check the environment)")
@@ -8073,9 +8329,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.exclude:
         _LOG.info("excluding %s", ", ".join(repr(g) for g in args.exclude))
-    ImageBackend.lossless_images = args.image_lossless
-    if args.image_max_dpi > 0:
-        ImageBackend.MAX_OUTPUT_DPI = args.image_max_dpi
     if regex:
         _LOG.info("filter %r matched %d drawing(s)", regex, len(sources))
     if args.limit:
@@ -8096,6 +8349,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         in_root = Path(os.path.commonpath([str(p.parent) for p in sources]))
 
     # -- backend -----------------------------------------------------------
+    problem = apply_args(args)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
     try:
         chain = select_backend_chain(
             args.backend, need_dwg, strategy=args.strategy
@@ -8105,42 +8362,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # print it and use exit code 2 (environment problem), not 1.
         print(exc, file=sys.stderr)
         return 2
-
-    if args.accore_script:
-        try:
-            AcCoreConsoleBackend.script_override = Path(
-                args.accore_script
-            ).read_text(encoding="utf-8")
-            _LOG.info("using AutoCAD script template %s", args.accore_script)
-        except OSError as exc:
-            print(f"cannot read --accore-script: {exc}", file=sys.stderr)
-            return 2
-    if args.accore_lang:
-        AcCoreConsoleBackend.language = args.accore_lang
-    AcCoreConsoleBackend.command = args.accore_command
-    AcCoreConsoleBackend.CALIBRATE = args.accore_calibrate
-    AcCoreConsoleBackend.mode = args.accore_mode
-    AcadComBackend.attach = args.acad_attach
-    AcadComBackend.recycle_after = max(0, args.acad_recycle_after)
-    AcadComBackend.window_mode = args.acad_window
-    if args.acad_pc3:
-        # Set the OVERRIDE on both, not the stock default: PC3 stays the
-        # documented stock name so a failure message can still say what was
-        # tried and what the stock name is.
-        AcCoreConsoleBackend.pc3 = args.acad_pc3
-        AcadComBackend.pc3 = args.acad_pc3
-        _LOG.info("AutoCAD plotter configuration: %s", args.acad_pc3)
-
-    AcCoreConsoleBackend.PROBE_TIMEOUT = max(5.0, args.acad_probe_timeout)
-    if args.acad_device:
-        # Pinned, so _calibrate() never runs: _device is the cached winner and
-        # a non-None value is what short-circuits calibration.
-        AcCoreConsoleBackend._device = args.acad_device
-        _LOG.info("accoreconsole plot device pinned to %r "
-                  "(calibration skipped)", args.acad_device)
-    if args.oda_exe:
-        OdaEzdxfBackend.exe_override = args.oda_exe
-        _LOG.info("ODA File Converter: %s", args.oda_exe)
 
     backend_cls = chain[0]
     if len(chain) > 1:
@@ -8153,20 +8374,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             backend_cls.name,
         )
 
-    spec = PageSpec(
-        paper=args.paper,
-        units=args.units,
-        landscape=args.landscape,
-        max_page_mm=args.max_page_mm,
-        trim_outliers=args.trim_outliers,
-        outlier_factor=args.outlier_factor,
-        margin_mm=args.margin,
-        scale=args.scale,
-        layouts=args.layouts,
-        monochrome=not args.colour,
-        lineweight_scale=args.lineweight_scale,
-        background=args.background,
-    )
+    spec = spec_from_args(args)
 
     out_root = args.out.expanduser().resolve()
 
@@ -8185,6 +8393,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         recycle_after=args.recycle_after,
         dry_run=args.dry_run,
         report_memory=args.report_memory,
+        retry_set_aside=not args.no_second_try,
+        autocad_workers=args.autocad_workers,
     )
     elapsed = time.perf_counter() - started
 
@@ -8210,16 +8420,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     print(
         f"\n{stats['total']} drawing(s): "
-        f"{stats['ok']} converted, {stats['skipped']} skipped, "
+        f"{stats['ok']} converted, {stats['partial']} incomplete, "
+        f"{stats['skipped']} already there, "
+        f"{stats['set_aside']} set aside, "
         f"{stats['failed']} failed -> {stats['pdfs']} PDF(s) "
         f"in {elapsed:.1f} s wall ({' -> '.join(c.name for c in chain)})",
         file=sys.stderr,
     )
 
-    if stats["failed"]:
-        print("\nFailures:", file=sys.stderr)
+    if stats["failed"] or stats["set_aside"]:
+        print("\nNot converted:", file=sys.stderr)
         for row in rows:
-            if row["status"] == "failed":
+            if row["status"] in ("failed", "set-aside"):
                 print(f"  {row['source']}\n      {row['message']}", file=sys.stderr)
         return 1
     return 0

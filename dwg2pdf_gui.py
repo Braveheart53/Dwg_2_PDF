@@ -18,6 +18,17 @@ Author Email: naval.antennas@gmail.com
 Work Phone: (304) 456-2216
 # %%% Revisions
 Semantic versioning: External Release.Internal Release.Working version
+# %%%% 0.3.0: Runs, queue, memory; companion to engine 0.6.0.
+#           * One line per file being converted, with progress and Skip.
+#           * Set aside tab: skipped and slow files, tried again at the end.
+#           * Folders and options are remembered; "Start a new set".
+#           * Number of files at once on the first tab, changeable in a run.
+#           * Page size with dimensions, orientation, resolution, hidden
+#             lines, searchable text and OCR.
+#           * Fixed: image options and "Restart AutoCAD every" had no
+#             effect; "AutoCAD command" accepted what the engine refuses;
+#             the log file missed the DEBUG lines.
+#           * Qt.py instead of QtPy.
 # %%%% 0.2.14: Large-scan support; companion to engine 0.3.18.
 # Date: 2026-09-09
 #              No new controls -- the single "Also convert image files"
@@ -351,10 +362,10 @@ Semantic versioning: External Release.Internal Release.Working version
 #           64 CAD processes at once.
 #       PARALLEL_MODE_NOTE: the reasoning shown in the Performance tab.
 # %%%%% More Info
-#       Toolkit is QtPy (the abstraction layer) with PySide6 as the binding,
-#       so ``from qtpy import QtWidgets`` rather than importing PySide6
-#       directly.  A future environment with PyQt5/6 needs no change here,
-#       only QT_API.
+#       Toolkit is Qt.py (the abstraction layer) with PySide6 as the binding,
+#       so ``from Qt import QtWidgets`` rather than importing PySide6
+#       directly.  An environment with another binding needs no change here,
+#       only QT_PREFERRED_BINDING.
 =============================================================================
 """
 # %% Imports
@@ -368,22 +379,32 @@ import subprocess
 import sys
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 # ============================================================================
-# %%% IMPORTS - Qt, through the QtPy abstraction layer
+# %%% IMPORTS - Qt, through the Qt.py abstraction layer
 # ============================================================================
+# Qt.py (import name ``Qt``), not QtPy (import name ``qtpy``): two different
+# packages.  PySide6 is the binding this window is written for, so it is tried
+# first; the rest are fallbacks.  setdefault, so an operator's own choice of
+# binding wins.  Qt.py splits this variable on os.pathsep.
+os.environ.setdefault(
+    "QT_PREFERRED_BINDING",
+    os.pathsep.join(("PySide6", "PyQt6", "PySide2", "PyQt5")))
 try:
-    from qtpy import QtCore, QtGui, QtWidgets
-    from qtpy.QtCore import Qt, Signal, Slot
+    from Qt import QtCore, QtGui, QtWidgets
 except ImportError as _exc:  # pragma: no cover - environment, not logic
     sys.stderr.write(
-        "This GUI needs QtPy and a Qt binding:\n"
-        "    pip install qtpy PySide6\n"
+        "This GUI needs Qt.py and a Qt binding:\n"
+        "    pip install Qt.py PySide6\n"
         f"(import failed: {_exc})\n"
     )
     raise SystemExit(2)
+# Bound from QtCore rather than ``from Qt.QtCore import Qt``, which would
+# shadow the abstraction layer's own module name.
+Qt = QtCore.Qt
+Signal = QtCore.Signal
+Slot = QtCore.Slot
 # ============================================================================
 # %%% IMPORTS - the conversion engine (same folder)
 # ============================================================================
@@ -391,6 +412,7 @@ _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 import dwg2pdf as engine   # noqa: E402
+import dwg2pdf_runner as runner   # noqa: E402
 
 # ============================================================================
 # %% SCRIPT-LEVEL KNOBS  (kept at the top per spec)
@@ -398,7 +420,7 @@ import dwg2pdf as engine   # noqa: E402
 __author__ = "William W. Wallace"
 __email__ = "naval.antennas@gmail.com"
 __phone__ = "(304) 456-2216"
-__revision__ = "0.2.21"
+__revision__ = "0.3.0"
 
 #: Percent of logical cores used by the "Automatic (by CPU cores)" mode.
 DEFAULT_CORE_PERCENT = 75
@@ -411,16 +433,14 @@ WORKER_CAP = 16
 #: Shown in the Performance tab.  Kept as a constant so the reasoning lives
 #: with the code that implements it rather than only in a docstring.
 PARALLEL_MODE_NOTE = (
-    "Cores is the better default. Each drawing is independent, so this "
-    "scales almost linearly until the disk saturates. The work is split "
-    "between a decoder subprocess (I/O-bound, releases the GIL) and ezdxf's "
-    "C extensions (CPU-bound), so ~75% of logical cores keeps every core fed "
-    "without thrashing.\n\n"
-    "Choose a fixed job count when something else is competing for the "
-    "machine, or when the AutoCAD backend is in use and licence seats are "
-    "limited — every worker checks one out.\n\n"
-    "There is no GPU path: DXF-to-PDF is a vector-to-vector transform with "
-    "no dense arithmetic kernel. Scale by cores, not cards."
+    "Every file is converted by a process of its own, so files do not wait "
+    "for each other and any one of them can be skipped. Up to one per "
+    "processor core the speed grows almost in step: two at once took half "
+    "the time of one. Beyond that there is nothing to gain.\n\n"
+    "Choose fewer when the machine is needed for other work.\n\n"
+    "A graphics card helps only with OCR of scans and images (see Page "
+    "Setup). Turning a drawing into a PDF is list-walking, not arithmetic, "
+    "so there a card has nothing to do."
 )
 
 #: Default window geometry.
@@ -656,27 +676,26 @@ class ConversionWorker(QtCore.QObject):
     run, so the work happens here and results arrive as queued signals -- the
     widgets are only ever touched from the GUI thread.
 
-    Cancellation is cooperative.  With a process pool it is checked between
-    completed futures; the pool is then shut down with ``cancel_futures`` so
-    queued work is dropped while running work finishes.  Killing a worker
-    mid-write would leave a truncated PDF, and the resume logic would then
-    have to tell "half written" from "finished", which it should not have to.
+    Every drawing runs in a process of its own (:mod:`dwg2pdf_runner`), so
+    Cancel and Skip act at once.  A finished PDF is moved into place in one
+    step, so nothing half-written stays behind.
     """
 
     progress = Signal(int, int, dict)
+    event = Signal(dict)
     message = Signal(str)
     finished = Signal(list, float, bool)
 
     def __init__(self, options: Dict[str, Any]) -> None:
         super().__init__()
         self._options = options
-        self._cancel = False
+        #: Skip, retry and cancel, safe to call from the window's thread.
+        self.control = runner.BatchControl()
 
-    @Slot()
     def cancel(self) -> None:
-        """Ask the run to stop; in-flight drawings finish first."""
-        self._cancel = True
-        self.message.emit("Cancelling - letting in-flight drawings finish...")
+        """Stop the run now.  Finished PDFs stay."""
+        self.control.cancel()
+        self.message.emit("Cancelling...")
 
     # ------------------------------------------------------------------
     @Slot()
@@ -735,9 +754,12 @@ class ConversionWorker(QtCore.QObject):
                 recycle_after=opts.get("recycle_after", 0),
                 report_memory=opts.get("report_memory", False),
                 progress=on_progress,
-                should_cancel=lambda: self._cancel,
+                control=self.control,
+                events=self.event.emit,
+                retry_set_aside=opts.get("retry_set_aside", True),
+                autocad_workers=opts.get("autocad_workers", 2),
             )
-            cancelled = self._cancel
+            cancelled = self.control.cancelled
 
             if rows and opts.get("write_manifest", True):
                 csv_path, json_path = engine.write_manifest(
@@ -854,6 +876,198 @@ def _human(n: float) -> str:
 
 
 # ============================================================================
+# %% FILES BEING CONVERTED, AND FILES SET ASIDE
+# ============================================================================
+class ActivePane(QtWidgets.QScrollArea):
+    """One line per file being converted: name, bar, stage, Skip button."""
+
+    skip = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWidgetResizable(True)
+        body = QtWidgets.QWidget()
+        self._grid = QtWidgets.QGridLayout(body)
+        self._grid.setColumnStretch(1, 1)
+        self._grid.setAlignment(Qt.AlignTop)
+        self.setWidget(body)
+        self._idle = QtWidgets.QLabel("Nothing is being converted.")
+        self._grid.addWidget(self._idle, 0, 0, 1, 5)
+        #: source -> its widgets
+        self.lines: Dict[str, dict] = {}
+        self._free: List[int] = []
+        self._next = 1
+        self._clock = QtCore.QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self._tick)
+
+    def start(self, source: str, label: str) -> None:
+        """Add a line for a file that has just been started."""
+        self.end(source)
+        row = self._free.pop(0) if self._free else self._next
+        if row == self._next:
+            self._next += 1
+        name = QtWidgets.QLabel(Path(source).name)
+        name.setToolTip(source)
+        bar = QtWidgets.QProgressBar()
+        bar.setRange(0, 100)
+        bar.setTextVisible(True)
+        stage = QtWidgets.QLabel(label)
+        stage.setMinimumWidth(170)
+        clock = QtWidgets.QLabel("0 s")
+        clock.setMinimumWidth(48)
+        button = QtWidgets.QPushButton("Skip")
+        button.setToolTip(
+            "Stop this file now and set it aside. It is tried again after\n"
+            "all the others; see the 'Set aside' tab.")
+        button.clicked.connect(lambda _=False, s=source: self._skip(s))
+        for column, widget in enumerate((name, bar, stage, clock, button)):
+            self._grid.addWidget(widget, row, column)
+        self.lines[source] = {"row": row, "bar": bar, "stage": stage,
+                              "clock": clock, "button": button,
+                              "began": time.monotonic(),
+                              "widgets": (name, bar, stage, clock, button)}
+        self._idle.hide()
+        self._clock.start()
+
+    def stage(self, source: str, text: str, fraction: float) -> None:
+        """Move a file's bar."""
+        line = self.lines.get(source)
+        if line is None:
+            return
+        # A second engine starts over; the bar must not run backwards within
+        # one engine.
+        value = int(round(100 * max(0.0, min(1.0, fraction))))
+        if text.startswith("trying ") or value > line["bar"].value():
+            line["bar"].setValue(value)
+        line["stage"].setText(text)
+
+    def end(self, source: str) -> None:
+        """Remove a file's line."""
+        line = self.lines.pop(source, None)
+        if line is None:
+            return
+        for widget in line["widgets"]:
+            self._grid.removeWidget(widget)
+            widget.hide()
+            widget.deleteLater()
+        self._free.append(line["row"])
+        self._free.sort()
+        if not self.lines:
+            self._idle.show()
+            self._clock.stop()
+
+    def clear(self) -> None:
+        """Remove every line."""
+        for source in list(self.lines):
+            self.end(source)
+
+    def _skip(self, source: str) -> None:
+        line = self.lines.get(source)
+        if line is not None:
+            line["button"].setEnabled(False)
+            line["stage"].setText("stopping...")
+        self.skip.emit(source)
+
+    def _tick(self) -> None:
+        for line in self.lines.values():
+            line["clock"].setText(
+                "%d s" % (time.monotonic() - line["began"]))
+
+
+class AsidePane(QtWidgets.QWidget):
+    """Files that were skipped or ran out of time, waiting for a new try."""
+
+    retry = Signal(list)
+    forget = Signal(list)
+
+    def __init__(self) -> None:
+        super().__init__()
+        box = QtWidgets.QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.note = QtWidgets.QLabel(
+            "Files you skipped, and files that ran past the time limit. They "
+            "are tried once more after all the others, with four times the "
+            "limit.")
+        self.note.setWordWrap(True)
+        box.addWidget(self.note)
+        self.table = QtWidgets.QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Drawing", "State", "Why"])
+        head = self.table.horizontalHeader()
+        head.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        head.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeToContents)
+        head.setSectionResizeMode(2, QtWidgets.QHeaderView.Stretch)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectRows)
+        box.addWidget(self.table, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.now_btn = QtWidgets.QPushButton("Try selected now")
+        self.now_btn.setToolTip(
+            "During a run: put the selected files next in line.\n"
+            "After a run: convert them.\n"
+            "Without a selection, all of them.")
+        self.now_btn.clicked.connect(lambda: self.retry.emit(self.chosen()))
+        self.drop_btn = QtWidgets.QPushButton("Remove selected")
+        self.drop_btn.setToolTip("Do not try the selected files again.")
+        self.drop_btn.clicked.connect(self._drop)
+        row.addWidget(self.now_btn)
+        row.addWidget(self.drop_btn)
+        row.addStretch(1)
+        box.addLayout(row)
+
+    def _row(self, source: str) -> int:
+        for i in range(self.table.rowCount()):
+            if self.table.item(i, 0).data(Qt.UserRole) == source:
+                return i
+        return -1
+
+    def sources(self) -> List[str]:
+        """Every file in the list."""
+        return [self.table.item(i, 0).data(Qt.UserRole)
+                for i in range(self.table.rowCount())]
+
+    def chosen(self) -> List[str]:
+        """The selected files, or all of them."""
+        rows = sorted({i.row() for i in self.table.selectedIndexes()})
+        every = self.sources()
+        return [every[i] for i in rows] if rows else every
+
+    def put(self, source: str, state: str, why: str) -> None:
+        """Add a file, or update its state."""
+        i = self._row(source)
+        if i < 0:
+            i = self.table.rowCount()
+            self.table.insertRow(i)
+            item = QtWidgets.QTableWidgetItem(Path(source).name)
+            item.setData(Qt.UserRole, source)
+            item.setToolTip(source)
+            self.table.setItem(i, 0, item)
+        elif not why:
+            why = self.table.item(i, 2).text()
+        self.table.setItem(i, 1, QtWidgets.QTableWidgetItem(state))
+        self.table.setItem(i, 2, QtWidgets.QTableWidgetItem(why))
+
+    def remove(self, source: str) -> None:
+        """Take a file off the list."""
+        i = self._row(source)
+        if i >= 0:
+            self.table.removeRow(i)
+
+    def _drop(self) -> None:
+        if not self.table.selectedIndexes():
+            return
+        gone = self.chosen()
+        for source in gone:
+            self.remove(source)
+        self.forget.emit(gone)
+
+    def clear(self) -> None:
+        """Empty the list."""
+        self.table.setRowCount(0)
+
+
+# ============================================================================
 # %% DETACHABLE LOG WINDOW
 # ============================================================================
 class LogWindow(QtWidgets.QMainWindow):
@@ -928,6 +1142,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_ui()
         self._attach_logging()
         self.refresh_backends()
+        self.load_memory()
         self._update_command()
 
     # ------------------------------------------------------------------
@@ -938,6 +1153,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m_file = self.menuBar().addMenu("&File")
         m_file.addAction("Add &folder...").triggered.connect(self._add_folder)
         m_file.addAction("Add f&iles...").triggered.connect(self._add_files)
+        act_new = m_file.addAction("Start a &new set")
+        act_new.setShortcut(QtGui.QKeySequence.New)
+        act_new.triggered.connect(self.new_set)
         m_file.addSeparator()
         m_file.addAction("Re-&probe engines").triggered.connect(
             self.refresh_backends)
@@ -1004,8 +1222,10 @@ class MainWindow(QtWidgets.QMainWindow):
         row = QtWidgets.QHBoxLayout()
         for text, slot in (("Add folder...", self._add_folder),
                            ("Add files...", self._add_files),
+                           ("Add from list...", self._add_list),
                            ("Remove selected", self._remove_selected),
-                           ("Clear", self._clear_inputs)):
+                           ("Clear", self._clear_inputs),
+                           ("Start a new set", self.new_set)):
             b = QtWidgets.QPushButton(text)
             b.clicked.connect(slot)
             row.addWidget(b)
@@ -1057,11 +1277,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.imgdpi_spin = QtWidgets.QSpinBox()
         self.imgdpi_spin.setRange(0, 2400)
         self.imgdpi_spin.setValue(0)
-        self.imgdpi_spin.setSpecialValueText("engine default")
+        self.imgdpi_spin.setSpecialValueText("every pixel (highest)")
         self.imgdpi_spin.setSuffix(" dpi")
         self.imgdpi_spin.setToolTip(
             "Cap the resolution of converted images (--image-max-dpi).\n"
-            "Lower values shrink the PDF; 0 leaves the engine default."
+            "Lower values shrink the PDF and the memory needed; the default\n"
+            "keeps every pixel the image has."
         )
         self.imgdpi_spin.valueChanged.connect(self._update_command)
 
@@ -1083,9 +1304,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "same name. A multi-page TIFF or GIF becomes a multi-page PDF\n"
             "with one bookmark per page.\n"
             "\n"
-            "Off by default: a drawing folder usually also holds thumbnails,\n"
-            "logos and scanned correspondence that nobody wants in a drawing\n"
-            "set.\n"
+            "Clear this if the folders also hold thumbnails, logos or\n"
+            "correspondence that should not become PDFs.\n"
             "\n"
             ".emf and .wmf need Windows -- they are rendered through the\n"
             "Windows GDI, and cannot be rasterised on Linux or macOS.\n"
@@ -1096,6 +1316,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "on a 244 MP scan it needs 76 MB per worker instead of 603 MB,\n"
             "and runs twice as fast. Everything still works without it."
         )
+        self.images_cb.setChecked(True)
         self.images_cb.stateChanged.connect(self._rescan)
         self.skip_cb = QtWidgets.QCheckBox("Skip already-converted")
         self.skip_cb.setChecked(True)
@@ -1156,7 +1377,35 @@ class MainWindow(QtWidgets.QMainWindow):
             "Where the first few PDFs will actually be written.")
         o.addRow("Preview", self.preview_view)
         lay.addWidget(gb_out)
+
+        # --- how many at once -----------------------------------------
+        line = QtWidgets.QHBoxLayout()
+        line.addWidget(QtWidgets.QLabel("Convert at the same time:"))
+        self.jobs_spin = QtWidgets.QSpinBox()
+        self.jobs_spin.setRange(1, WORKER_CAP)
+        self.jobs_spin.setValue(resolve_worker_count(
+            "cores", DEFAULT_CORE_PERCENT, 1))
+        self.jobs_spin.setSuffix(" file(s)")
+        self.jobs_spin.setToolTip(
+            "How many files are converted at once (--workers). About one per\n"
+            "processor core is fastest; this machine has %d. It can be\n"
+            "changed while a conversion runs." % (os.cpu_count() or 1))
+        self.jobs_spin.valueChanged.connect(self._jobs_changed)
+        line.addWidget(self.jobs_spin)
+        line.addStretch(1)
+        lay.addLayout(line)
         return w
+
+    def _jobs_changed(self, count: int) -> None:
+        """Use the new number now if a conversion runs."""
+        if hasattr(self, "par_combo"):
+            index = self.par_combo.findData("jobs")
+            if self.par_combo.currentIndex() != index:
+                self.par_combo.setCurrentIndex(index)
+            else:
+                self._parallel_changed()
+        if self._worker is not None:
+            self._worker.control.set_workers(count)
 
     # -- Tab 2: Engine -------------------------------------------------
     def _tab_engine(self) -> QtWidgets.QWidget:
@@ -1204,6 +1453,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "Override the path to AutoCAD's accoreconsole.exe.\n"
             "Only needed if AutoCAD is installed somewhere unusual."
         )
+        self.acc_edit.textChanged.connect(self._update_command)
         f.addRow("accoreconsole.exe", self._with_browse(
             self.acc_edit, self._pick_accore))
 
@@ -1227,18 +1477,15 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("AutoCAD script", self._with_browse(
             self.accscript_edit, self._pick_accscript))
 
-        self.acccmd_edit = QtWidgets.QLineEdit()
-        self.acccmd_edit.setPlaceholderText("blank = -PLOT (the default)")
-        self.acccmd_edit.setToolTip(
-            "Override the AutoCAD command accoreconsole is driven with.\n"
-            "\n"
-            "Leave blank unless your release names it differently. -PLOT is\n"
-            "answered prompt by prompt, so a different command will not be\n"
-            "understood by the answer table and the run will fail cleanly\n"
-            "rather than plot the wrong thing."
+        self.acccmd_combo = QtWidgets.QComboBox()
+        self.acccmd_combo.addItem("-PLOT (recommended)", "plot")
+        self.acccmd_combo.addItem("-EXPORTPDF", "exportpdf")
+        self.acccmd_combo.setToolTip(
+            "The AutoCAD command the core console is driven with\n"
+            "(--accore-command). These two are the only ones it can use."
         )
-        self.acccmd_edit.textChanged.connect(self._update_command)
-        f.addRow("AutoCAD command", self.acccmd_edit)
+        self.acccmd_combo.currentIndexChanged.connect(self._update_command)
+        f.addRow("AutoCAD command", self.acccmd_combo)
 
         self.acclang_edit = QtWidgets.QLineEdit()
         self.acclang_edit.setPlaceholderText("blank = do not pass /l")
@@ -1401,25 +1648,22 @@ class MainWindow(QtWidgets.QMainWindow):
         # and one missing prompt shifts every later answer by one.
         self.accoremode_combo = QtWidgets.QComboBox()
         for label, value in (
-            ("Answer the prompts AutoCAD asks (recommended)", "prompt"),
+            ("Program inside AutoCAD (recommended)", "lisp"),
+            ("Answer the prompts AutoCAD asks", "prompt"),
             ("Fixed script (.scr) -- for comparison only", "script"),
         ):
             self.accoremode_combo.addItem(label, value)
         self.accoremode_combo.setToolTip(
-            "How accoreconsole's -PLOT prompts get answered.\n"
+            "How AutoCAD's core console is told to plot (--accore-mode).\n"
             "\n"
-            "The old fixed .scr assumed a prompt ORDER. It is not\n"
-            "fixed: AutoCAD asks 'Enter paper units' for some devices\n"
-            "and not others, and may skip plot area, scale and offset\n"
-            "entirely. One missing prompt shifts every later answer by\n"
-            "one, and the console then exits 0 having plotted nothing.\n"
-            "\n"
-            "'Answer the prompts' reads each question and replies to\n"
-            "THAT question; an unrecognised prompt takes the default."
+            "The program recognises the sheet from the border, plots it in\n"
+            "one call and reports back. The other two answer AutoCAD's\n"
+            "questions from outside, which fails when AutoCAD asks a\n"
+            "different set of questions; they are kept for comparison."
         )
         self.accoremode_combo.currentIndexChanged.connect(
             self._update_command)
-        f.addRow("accoreconsole prompts", self.accoremode_combo)
+        f.addRow("How AutoCAD plots", self.accoremode_combo)
 
         self.attach_cb = QtWidgets.QCheckBox(
             "Use an already-running AutoCAD (not recommended)")
@@ -1437,11 +1681,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.attach_cb.toggled.connect(self._update_command)
         f.addRow("", self.attach_cb)
 
-        self.recycle_spin = QtWidgets.QSpinBox()
-        self.recycle_spin.setRange(0, 1000)
-        self.recycle_spin.setValue(50)
-        self.recycle_spin.setSpecialValueText("never")
-        self.recycle_spin.setToolTip(
+        self.acadrecycle_spin = QtWidgets.QSpinBox()
+        self.acadrecycle_spin.setRange(0, 1000)
+        self.acadrecycle_spin.setValue(50)
+        self.acadrecycle_spin.setSpecialValueText("never")
+        self.acadrecycle_spin.setToolTip(
             "Quit and restart AutoCAD every N drawings.\n"
             "\n"
             "An automation session accumulates state and eventually\n"
@@ -1451,8 +1695,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "Not every drawing: that would spend 30-60 s of AutoCAD\n"
             "start-up per sheet."
         )
-        self.recycle_spin.valueChanged.connect(self._update_command)
-        f.addRow("Restart AutoCAD every", self.recycle_spin)
+        self.acadrecycle_spin.valueChanged.connect(self._update_command)
+        f.addRow("Restart AutoCAD every", self.acadrecycle_spin)
         lay.addWidget(gb)
 
         gb2 = QtWidgets.QGroupBox("Engines detected on this machine")
@@ -1532,15 +1776,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.paper_combo = QtWidgets.QComboBox()
         self.paper_combo.addItem(
-            "AUTO - detect from the drawing's paper space", "AUTO")
+            "AUTO - recognise the sheet from the drawing", "AUTO")
         self.paper_combo.addItem("FIT - size the page to the drawing", "FIT")
-        for key in sorted(k for k in engine.PAPER_SIZES_MM
-                          if k not in ("FIT", "AUTO")):
-            self.paper_combo.addItem(key, key)
+        for key, (short, long) in sorted(
+                (kv for kv in engine.PAPER_SIZES_MM.items()
+                 if kv[0] not in ("FIT", "AUTO")),
+                key=lambda kv: (kv[0].split("_")[0] not in ("ANSI",),
+                                kv[0].split("_")[0], kv[1])):
+            label = "%s  -  %g x %g in  (%g x %g mm)" % (
+                key.replace("_", " "), round(short / 25.4, 2),
+                round(long / 25.4, 2), short, long)
+            self.paper_combo.addItem(label, key)
         self.paper_combo.setToolTip(
-            "AUTO reads the sheet size stored in the drawing's paper space "
-            "page setup - what the draughtsman chose when they last plotted "
-            "it - and falls back to FIT for a drawing that has none."
+            "AUTO recognises the standard sheet from the drawing's border\n"
+            "and gives the page exactly that size, at the true scale. A\n"
+            "drawing without a recognisable border is fitted instead.\n\n"
+            "Any other entry forces that sheet for every drawing."
         )
         self.paper_combo.currentIndexChanged.connect(self._update_command)
         f.addRow("Paper", self.paper_combo)
@@ -1567,9 +1818,90 @@ class MainWindow(QtWidgets.QMainWindow):
         self.units_combo.currentIndexChanged.connect(self._update_command)
         f.addRow("Drawing units", self.units_combo)
 
-        self.landscape_cb = QtWidgets.QCheckBox("Landscape")
-        self.landscape_cb.stateChanged.connect(self._update_command)
-        f.addRow("", self.landscape_cb)
+        self.orient_combo = QtWidgets.QComboBox()
+        for label, val in (("Automatic - follow the drawing", "auto"),
+                           ("Landscape", "landscape"),
+                           ("Portrait", "portrait")):
+            self.orient_combo.addItem(label, val)
+        self.orient_combo.setToolTip(
+            "Applies when a sheet size is forced above (--orientation).")
+        self.orient_combo.currentIndexChanged.connect(self._update_command)
+        f.addRow("Orientation", self.orient_combo)
+
+        self.resolution_combo = QtWidgets.QComboBox()
+        for label, val in (
+            ("Vector - sharp at any zoom, images at every pixel", 0),
+            ("1200 dpi image", 1200), ("600 dpi image", 600),
+            ("400 dpi image", 400), ("300 dpi image", 300),
+            ("200 dpi image", 200), ("150 dpi image", 150),
+        ):
+            self.resolution_combo.addItem(label, val)
+        self.resolution_combo.setToolTip(
+            "Vector keeps lines as lines (--resolution vector) and is the\n"
+            "best quality there is. The other entries turn each page into\n"
+            "one image, for viewers that struggle with very dense sheets.\n"
+            "An E-size sheet at 1200 dpi is 2.1 thousand megapixels."
+        )
+        self.resolution_combo.currentIndexChanged.connect(
+            self._update_command)
+        f.addRow("Resolution", self.resolution_combo)
+        f.addRow("Image files", self.imgdpi_spin)
+        f.addRow("", self.imglossless_cb)
+
+        self.hidden_cb = QtWidgets.QCheckBox(
+            "Remove hidden lines in views that ask for it")
+        self.hidden_cb.setChecked(True)
+        self.hidden_cb.setToolTip(
+            "Views of 3-D models can be marked 'hide lines when plotting'.\n"
+            "Clear this to see every line (--show-hidden-lines).")
+        self.hidden_cb.stateChanged.connect(self._update_command)
+        f.addRow("", self.hidden_cb)
+
+        self.ocr_combo = QtWidgets.QComboBox()
+        for label, val in (
+            ("Automatic - drawing's own text; read scans and images", "auto"),
+            ("Read every page as well", "all"),
+            ("No text layer", "off"),
+        ):
+            self.ocr_combo.addItem(label, val)
+        self.ocr_combo.setToolTip(
+            "Makes the PDFs searchable (--ocr). The text is invisible and\n"
+            "sits on top of the page; the picture is never changed.\n\n"
+            "A drawing's own strings are known exactly and need no reading.\n"
+            "Scans and images have none, so they are read (OCR)."
+        )
+        self.ocr_combo.currentIndexChanged.connect(self._update_command)
+        f.addRow("Searchable text", self.ocr_combo)
+
+        self.ocrengine_combo = QtWidgets.QComboBox()
+        self.ocrengine_combo.addItem("Automatic", "auto")
+        self.ocrengine_combo.addItem(
+            "RapidOCR - best on drawings, can use a graphics card",
+            "rapidocr")
+        self.ocrengine_combo.addItem(
+            "Tesseract - built in, faster, reads less", "tesseract")
+        self.ocrengine_combo.currentIndexChanged.connect(
+            self._update_command)
+        f.addRow("OCR engine", self.ocrengine_combo)
+
+        self.ocrlang_edit = QtWidgets.QLineEdit("eng")
+        self.ocrlang_edit.setToolTip(
+            "Tesseract language code, e.g. eng or eng+deu (--ocr-lang).\n"
+            "English is included; others need their .traineddata file in\n"
+            "vendor/tessdata.")
+        self.ocrlang_edit.textChanged.connect(self._update_command)
+        f.addRow("OCR language", self.ocrlang_edit)
+
+        self.gpu_cb = QtWidgets.QCheckBox(
+            "Let OCR use a graphics card (AMD or nVidia) if it can")
+        self.gpu_cb.setChecked(True)
+        self.gpu_cb.setToolTip(
+            "Needs RapidOCR and the matching package (--gpu):\n"
+            "  AMD or nVidia on Windows:  onnxruntime-directml\n"
+            "  nVidia:                    onnxruntime-gpu\n"
+            "Without one, the processor is used.")
+        self.gpu_cb.stateChanged.connect(self._update_command)
+        f.addRow("", self.gpu_cb)
 
         self.maxpage_spin = QtWidgets.QDoubleSpinBox()
         self.maxpage_spin.setRange(0.0, 10000.0)
@@ -1658,7 +1990,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f = QtWidgets.QFormLayout(gb)
         self.par_combo = QtWidgets.QComboBox()
         self.par_combo.addItem("Automatic (by CPU cores)", "cores")
-        self.par_combo.addItem("Fixed job count", "jobs")
+        self.par_combo.addItem("The number on the first tab", "jobs")
         self.par_combo.addItem("Serial (one at a time)", "serial")
         self.par_combo.currentIndexChanged.connect(self._parallel_changed)
         f.addRow("Mode", self.par_combo)
@@ -1670,11 +2002,25 @@ class MainWindow(QtWidgets.QMainWindow):
         self.core_pct_spin.valueChanged.connect(self._parallel_changed)
         f.addRow("Core usage", self.core_pct_spin)
 
-        self.jobs_spin = QtWidgets.QSpinBox()
-        self.jobs_spin.setRange(1, WORKER_CAP)
-        self.jobs_spin.setValue(max(1, min(4, os.cpu_count() or 1)))
-        self.jobs_spin.valueChanged.connect(self._parallel_changed)
-        f.addRow("Jobs", self.jobs_spin)
+        self.acadworkers_spin = QtWidgets.QSpinBox()
+        self.acadworkers_spin.setRange(1, WORKER_CAP)
+        self.acadworkers_spin.setValue(2)
+        self.acadworkers_spin.setToolTip(
+            "How many AutoCAD core consoles may run at once\n"
+            "(--autocad-workers). Each one takes memory and, depending on\n"
+            "your licence, a seat.")
+        self.acadworkers_spin.valueChanged.connect(self._update_command)
+        f.addRow("AutoCAD consoles at once", self.acadworkers_spin)
+
+        self.secondtry_cb = QtWidgets.QCheckBox(
+            "Try files that were set aside again at the end")
+        self.secondtry_cb.setChecked(True)
+        self.secondtry_cb.setToolTip(
+            "Files you skipped or that ran past the time limit get one more\n"
+            "try after all others, with four times the limit\n"
+            "(--no-second-try switches this off).")
+        self.secondtry_cb.stateChanged.connect(self._update_command)
+        f.addRow("", self.secondtry_cb)
 
         self.workers_label = QtWidgets.QLabel()
         wf = self.workers_label.font()
@@ -1690,15 +2036,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.recycle_spin.setValue(0)
         self.recycle_spin.setSpecialValueText("never (recommended)")
         self.recycle_spin.setToolTip(
-            "Restart each worker after this many drawings.\n\n"
-            "OFF BY DEFAULT, deliberately. On Windows the pool uses the\n"
-            "'spawn' start method, so every recycled worker re-imports the\n"
-            "entry module - from the GUI that means re-importing all of Qt.\n"
-            "All workers also hit the limit on the SAME drawing and respawn\n"
-            "together: 4 workers with N=25 lands exactly on drawing 100, and\n"
-            "the run appears to freeze.\n\n"
-            "Memory is already bounded per drawing, so leave this off unless\n"
-            "you have measured a leak."
+            "Replace each worker process after this many files\n"
+            "(--recycle-after). Rarely needed: a worker holding more than\n"
+            "1.5 GB is replaced by itself after its file."
         )
         self.recycle_spin.valueChanged.connect(self._update_command)
         f2.addRow("Recycle worker after", self.recycle_spin)
@@ -1730,17 +2070,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mem_cb.stateChanged.connect(self._update_command)
         f2.addRow("", self.mem_cb)
         lay.addWidget(gb2)
-
-        warn = QtWidgets.QLabel(
-            "<b>Leave worker recycling off unless you have measured a "
-            "leak.</b> On Windows a recycled worker re-imports the entry "
-            "module (all of Qt, from here), and every worker hits the limit "
-            "on the same drawing - 4 workers with N=25 respawn together at "
-            "drawing 100 and the run looks frozen."
-        )
-        warn.setWordWrap(True)
-        warn.setStyleSheet("QLabel { padding: 6px; }")
-        lay.addWidget(warn)
 
         note = QtWidgets.QLabel(PARALLEL_MODE_NOTE)
         note.setWordWrap(True)
@@ -1839,7 +2168,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # -- results + log --------------------------------------------------
     def _results_panel(self) -> QtWidgets.QWidget:
-        tabs = QtWidgets.QTabWidget()
+        tabs = self.lower_tabs = QtWidgets.QTabWidget()
+
+        self.active = ActivePane()
+        self.active.skip.connect(self._skip_file)
+        tabs.addTab(self.active, "Converting now")
+        self.aside = AsidePane()
+        self.aside.retry.connect(self._retry_files)
+        self.aside.forget.connect(self._forget_files)
 
         self.table = QtWidgets.QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
@@ -1854,6 +2190,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.table.setSelectionBehavior(
             QtWidgets.QAbstractItemView.SelectRows)
         tabs.addTab(self.table, "Results")
+        tabs.addTab(self.aside, "Set aside")
 
         log_page = QtWidgets.QWidget()
         lv = QtWidgets.QVBoxLayout(log_page)
@@ -1985,21 +2322,165 @@ class MainWindow(QtWidgets.QMainWindow):
                __author__, __email__, __email__, __phone__)
         )
 
+    # -- memory between sessions ----------------------------------------
+    @staticmethod
+    def _store() -> QtCore.QSettings:
+        """Where the window keeps what it remembers.
+
+        An INI file in the user's own settings folder.  DWG2PDF_SETTINGS
+        points it elsewhere, which is what the tests use.
+        """
+        path = os.environ.get("DWG2PDF_SETTINGS")
+        if path:
+            return QtCore.QSettings(path, QtCore.QSettings.IniFormat)
+        return QtCore.QSettings(
+            QtCore.QSettings.IniFormat, QtCore.QSettings.UserScope,
+            "AdaptiveElectrodynamics", "dwg2pdf")
+
+    #: Widgets that are not remembered: they belong to one run.
+    _FORGET = ("filter_edit", "pattern_edit", "limit_spin", "archive_edit",
+               "layout_name_edit", "out_edit")
+
+    def _remembered(self):
+        """``(name, widget)`` for every setting that is remembered."""
+        for name, widget in sorted(vars(self).items()):
+            if name in self._FORGET or name.startswith("_"):
+                continue
+            if isinstance(widget, (QtWidgets.QCheckBox, QtWidgets.QComboBox,
+                                   QtWidgets.QSpinBox, QtWidgets.QLineEdit,
+                                   QtWidgets.QDoubleSpinBox,
+                                   QtWidgets.QRadioButton)):
+                yield name, widget
+
+    def save_memory(self) -> None:
+        """Remember folders, options and the window for next time."""
+        store = self._store()
+        store.setValue("folders/inputs", [
+            self.in_list.item(i).text() for i in range(self.in_list.count())])
+        store.setValue("folders/output", self.out_edit.text())
+        store.setValue("window/geometry", self.saveGeometry())
+        store.setValue("window/dark", self._dark)
+        for name, w in self._remembered():
+            if isinstance(w, QtWidgets.QComboBox):
+                value = w.currentText()
+            elif isinstance(w, QtWidgets.QLineEdit):
+                value = w.text()
+            elif isinstance(w, QtWidgets.QAbstractButton):
+                value = w.isChecked()
+            else:
+                value = w.value()
+            store.setValue("options/" + name, value)
+        store.sync()
+
+    def load_memory(self) -> None:
+        """Put back what :meth:`save_memory` stored.
+
+        Anything missing or out of range keeps its default: an older or
+        damaged file must never stop the window from opening.
+        """
+        store = self._store()
+        for name, w in self._remembered():
+            value = store.value("options/" + name)
+            if value is None:
+                continue
+            try:
+                if isinstance(w, QtWidgets.QComboBox):
+                    index = w.findText(str(value))
+                    if index >= 0:
+                        w.setCurrentIndex(index)
+                elif isinstance(w, QtWidgets.QLineEdit):
+                    w.setText(str(value))
+                elif isinstance(w, QtWidgets.QAbstractButton):
+                    on = str(value).lower() in ("true", "1")
+                    if on or not isinstance(w, QtWidgets.QRadioButton):
+                        w.setChecked(on)
+                else:
+                    w.setValue(type(w.value())(float(value)))
+            except (TypeError, ValueError):
+                continue
+        inputs = store.value("folders/inputs") or []
+        for path in ([inputs] if isinstance(inputs, str) else inputs):
+            if path and os.path.exists(path):
+                self._append_input(path)
+        self.out_edit.setText(str(store.value("folders/output") or ""))
+        geometry = store.value("window/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        if str(store.value("window/dark")).lower() in ("true", "1"):
+            for act in self._theme_group.actions():
+                if "Dark" in act.text():
+                    act.setChecked(True)
+            self.set_theme(True)
+
+    def _last_folder(self, which: str) -> str:
+        """The folder a file dialog should open in."""
+        path = str(self._store().value("folders/last_" + which) or "")
+        return path if path and os.path.isdir(path) else ""
+
+    def _note_folder(self, which: str, path: str) -> None:
+        """Remember where a file dialog ended."""
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        self._store().setValue("folders/last_" + which, folder)
+
+    def new_set(self) -> None:
+        """Clear the finished set and get ready for the next one.
+
+        Files, filters, results and progress go.  The options stay, and the
+        dialogs open where they were last used, so the next folder is a few
+        clicks away and nothing of the previous run leaks into it.
+        """
+        self.in_list.clear()
+        self.out_edit.clear()
+        self.archive_edit.clear()
+        for edit in (self.filter_edit, self.pattern_edit,
+                     self.layout_name_edit):
+            edit.clear()
+        self.limit_spin.setValue(0)
+        self.preset_combo.setCurrentIndex(0)
+        self.table.setRowCount(0)
+        self.active.clear()
+        self.aside.clear()
+        self._count_aside()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.scan_inputs()
+        self._archive_changed()
+        self.statusBar().showMessage(
+            "Ready for the next set of drawings")
+        self.tabs.setCurrentIndex(0)
+
     # -- inputs ---------------------------------------------------------
     def _add_folder(self) -> None:
         path = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Add a drawings folder")
+            self, "Add a drawings folder", self._last_folder("source"))
         if path:
+            self._note_folder("source", path)
             self._append_input(path)
             if not self.out_edit.text().strip():
                 self.out_edit.setText(str(Path(path) / "PDF"))
 
     def _add_files(self) -> None:
+        images = " ".join("*" + x for x in sorted(engine.IMAGE_SUFFIXES))
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Add drawings", "",
-            "Drawings (*.dwg *.dxf);;All files (*)")
+            self, "Add drawings", self._last_folder("source"),
+            "Drawings and images (*.dwg *.dxf %s);;Drawings (*.dwg *.dxf);;"
+            "Images (%s);;All files (*)" % (images, images))
         for f in files:
             self._append_input(f)
+        if files:
+            self._note_folder("source", files[0])
+            if not self.out_edit.text().strip():
+                self.out_edit.setText(str(Path(files[0]).parent / "PDF"))
+
+    def _add_list(self) -> None:
+        """Add the drawings named in a text file (--from-list)."""
+        name, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "List of drawings", self._last_folder("target"),
+            "Lists (*.txt);;All files (*)")
+        if name:
+            self._note_folder("target", name)
+            for path in runner.read_list(Path(name)):
+                self._append_input(str(path))
 
     def _append_input(self, path: str) -> None:
         existing = {self.in_list.item(i).text()
@@ -2023,8 +2504,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _pick_output(self) -> None:
         path = QtWidgets.QFileDialog.getExistingDirectory(
-            self, "Output folder")
+            self, "Output folder",
+            self.out_edit.text().strip() or self._last_folder("target"))
         if path:
+            self._note_folder("target", path)
             self.out_edit.setText(path)
 
     def _pick_accore(self) -> None:
@@ -2053,11 +2536,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def refresh_backends(self) -> None:
         """Probe the machine and repopulate the engine list."""
         override = self.acc_edit.text().strip() if hasattr(self, "acc_edit") else ""
-        if override and os.path.isfile(override):
-            # Put the user's explicit path at the front of the search list.
-            engine._DEFAULT_TOOL_PATHS["accoreconsole"] = (
-                (override,) + tuple(engine._DEFAULT_TOOL_PATHS["accoreconsole"])
-            )
+        # On the class, because that is what reaches the worker processes.
+        engine.AcCoreConsoleBackend.exe_override = override or None
 
         self.backend_combo.blockSignals(True)
         self.backend_combo.clear()
@@ -2175,7 +2655,6 @@ class MainWindow(QtWidgets.QMainWindow):
         """Enable the relevant control and show the resolved worker count."""
         mode = self.par_combo.currentData()
         self.core_pct_spin.setEnabled(mode == "cores")
-        self.jobs_spin.setEnabled(mode == "jobs")
         n = resolve_worker_count(mode, self.core_pct_spin.value(),
                                  self.jobs_spin.value())
         note = ""
@@ -2240,7 +2719,13 @@ class MainWindow(QtWidgets.QMainWindow):
         return engine.PageSpec(
             paper=self.paper_combo.currentData(),
             units=self.units_combo.currentData(),
-            landscape=self.landscape_cb.isChecked(),
+            orientation=self.orient_combo.currentData(),
+            raster_dpi=int(self.resolution_combo.currentData()),
+            hidden_lines=self.hidden_cb.isChecked(),
+            ocr=self.ocr_combo.currentData(),
+            ocr_engine=self.ocrengine_combo.currentData(),
+            ocr_lang=self.ocrlang_edit.text().strip() or "eng",
+            gpu="auto" if self.gpu_cb.isChecked() else "off",
             max_page_mm=self.maxpage_spin.value(),
             trim_outliers=self.trim_cb.isChecked(),
             outlier_factor=self.outlier_spin.value(),
@@ -2295,8 +2780,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         import logging as _logging
 
-        level = _logging.DEBUG if self.verboselibs_cb.isChecked() \
-            else _logging.INFO
+        detail = self.verboselibs_cb.isChecked()
+        root = _logging.getLogger()
         for h in list(_logging.getLogger().handlers):
             if isinstance(h, _logging.FileHandler):
                 _logging.getLogger().removeHandler(h)
@@ -2318,14 +2803,21 @@ class MainWindow(QtWidgets.QMainWindow):
             except OSError as exc:
                 _logging.getLogger("dwg2pdf_gui").warning(
                     "cannot write log file %s: %s", path, exc)
-        if self.verboselibs_cb.isChecked():
-            # Drop the library cap from the pane handler so ezdxf detail
-            # reaches it, which is the whole point of the checkbox.
-            for h in list(_logging.getLogger().handlers):
-                for filt in list(getattr(h, "filters", [])):
-                    if isinstance(filt, engine._LibraryCapFilter):
-                        h.removeFilter(filt)
-        _logging.getLogger().setLevel(min(level, _logging.INFO))
+        # The pane: its own level and its own library cap, both set afresh on
+        # every run.  Until 0.3.0 the cap was removed once and never came
+        # back, and the last line here reset the root logger to INFO, so the
+        # log file never received the DEBUG lines it exists for.
+        for h in list(root.handlers):
+            if not isinstance(h, QtLogHandler):
+                continue
+            h.setLevel(_logging.DEBUG if detail else _logging.INFO)
+            for filt in list(h.filters):
+                if isinstance(filt, engine._LibraryCapFilter):
+                    h.removeFilter(filt)
+            if not detail:
+                h.filters.insert(0, engine._LibraryCapFilter(
+                    engine._LIBRARY_LOGGERS, _logging.WARNING))
+        root.setLevel(_logging.DEBUG if (path or detail) else _logging.INFO)
 
     def _browse_oda(self) -> None:
         """Pick ODAFileConverter from disk.
@@ -2358,12 +2850,24 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if spec.layouts != "auto":
             parts += ["--layouts", spec.layouts]
-        if spec.paper != "FIT":
+        if spec.paper != "AUTO":
             parts += ["--paper", spec.paper]
+        if spec.orientation != "auto":
+            parts += ["--orientation", spec.orientation]
+        if spec.raster_dpi:
+            parts += ["--resolution", str(spec.raster_dpi)]
+        if not spec.hidden_lines:
+            parts.append("--show-hidden-lines")
+        if spec.ocr != "auto":
+            parts += ["--ocr", spec.ocr]
+        if spec.ocr_engine != "auto":
+            parts += ["--ocr-engine", spec.ocr_engine]
+        if spec.ocr_lang != "eng":
+            parts += ["--ocr-lang", spec.ocr_lang]
+        if spec.gpu != "auto":
+            parts += ["--gpu", spec.gpu]
         if spec.units != "auto":
             parts += ["--units", spec.units]
-        if spec.landscape:
-            parts.append("--landscape")
         if spec.max_page_mm != 1189.0:
             parts += ["--max-page-mm", "%g" % spec.max_page_mm]
         if spec.margin_mm != 5.0:
@@ -2413,6 +2917,10 @@ class MainWindow(QtWidgets.QMainWindow):
             parts.append("--report-memory")
         if self.recycle_spin.value():
             parts += ["--recycle-after", str(self.recycle_spin.value())]
+        if self.acadworkers_spin.value() != 2:
+            parts += ["--autocad-workers", str(self.acadworkers_spin.value())]
+        if not self.secondtry_cb.isChecked():
+            parts.append("--no-second-try")
         if self.timeout_spin.value() != 300:
             parts += ["--timeout", str(self.timeout_spin.value())]
         if self.device_edit.text().strip():
@@ -2422,9 +2930,8 @@ class MainWindow(QtWidgets.QMainWindow):
             parts += ["--acad-probe-timeout", str(self.probe_spin.value())]
         if self.oda_edit.text().strip():
             parts += ["--oda-exe", '"%s"' % self.oda_edit.text().strip()]
-        if self.acccmd_edit.text().strip():
-            parts += ["--accore-command",
-                      '"%s"' % self.acccmd_edit.text().strip()]
+        if self.acccmd_combo.currentData() != "plot":
+            parts += ["--accore-command", self.acccmd_combo.currentData()]
         if self.imgdpi_spin.value():
             parts += ["--image-max-dpi", str(self.imgdpi_spin.value())]
         if self.imglossless_cb.isChecked():
@@ -2442,12 +2949,15 @@ class MainWindow(QtWidgets.QMainWindow):
             parts += ["--acad-pc3", '"%s"' % self.pc3_edit.text().strip()]
         for glob in self._excludes():
             parts += ["--exclude", '"%s"' % glob]
-        if self.accoremode_combo.currentData() != "prompt":
+        if self.acc_edit.text().strip():
+            parts += ["--accoreconsole", '"%s"' % self.acc_edit.text().strip()]
+        if self.accoremode_combo.currentData() != "lisp":
             parts += ["--accore-mode", self.accoremode_combo.currentData()]
         if self.attach_cb.isChecked():
             parts += ["--acad-attach"]
-        if self.recycle_spin.value() != 50:
-            parts += ["--acad-recycle-after", str(self.recycle_spin.value())]
+        if self.acadrecycle_spin.value() != 50:
+            parts += ["--acad-recycle-after",
+                      str(self.acadrecycle_spin.value())]
         if self.acadwin_combo.currentData() != "auto":
             parts += ["--acad-window", self.acadwin_combo.currentData()]
         if not self.calib_cb.isChecked():
@@ -2463,13 +2973,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_view.appendPlainText(text)
 
     # -- running --------------------------------------------------------
-    def _validate(self) -> Optional[Dict[str, Any]]:
+    def _validate(self, only: Optional[List[Path]] = None
+                  ) -> Optional[Dict[str, Any]]:
         """Check the settings and assemble the worker's option dict."""
         self.scan_inputs()
-        if not self._sources:
+        sources = list(only) if only else self._sources
+        if not sources:
             QtWidgets.QMessageBox.warning(
                 self, "Nothing to convert",
-                "No .dwg or .dxf files matched. Check the selected folders "
+                "No drawings or images matched. Check the selected folders "
                 "and the filters on the Files tab.")
             return None
         out_text = self.out_edit.text().strip()
@@ -2479,7 +2991,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 "Choose where the PDFs should go, on the Files tab.")
             return None
 
-        need_dwg = any(p.suffix.lower() == ".dwg" for p in self._sources)
+        need_dwg = any(p.suffix.lower() == ".dwg" for p in sources)
         forced = self.backend_combo.currentData()
         try:
             chain = engine.select_backend_chain(
@@ -2490,6 +3002,43 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log(str(exc))
             return None
 
+        if not self._apply_engine_settings():
+            return None
+        self._apply_log_settings()
+
+        out_root = Path(out_text).expanduser().resolve()
+        archive = None
+        if self.archive_cb.isChecked():
+            archive = (self.archive_edit.text().strip()
+                       or str(self._default_archive_path()))
+
+        return {
+            "sources": sources,
+            "retry_set_aside": self.secondtry_cb.isChecked(),
+            "autocad_workers": self.acadworkers_spin.value(),
+            "in_root": self._in_root(),
+            "out_root": out_root,
+            "chain": chain,
+            "spec": self._spec(),
+            "flat": self.rb_flat.isChecked(),
+            "timeout": float(self.timeout_spin.value())
+            * (runner.SECOND_TRY_FACTOR if only else 1.0),
+            "skip_existing": self.skip_cb.isChecked() and not only,
+            "workers": resolve_worker_count(
+                self.par_combo.currentData(),
+                self.core_pct_spin.value(),
+                self.jobs_spin.value()),
+            "recycle_after": self.recycle_spin.value(),
+            "write_manifest": self.manifest_cb.isChecked(),
+            "merge_path": (str(out_root / "merged.pdf")
+                           if self.merge_cb.isChecked() else None),
+            "merge_bookmarks": self.bookmark_combo.currentData(),
+            "archive_path": archive,
+            "archive_format": self.archive_fmt.currentData(),
+        }
+
+    def _apply_engine_settings(self) -> bool:
+        """Copy the Engine tab into the backend classes."""
         # Apply the AutoCAD overrides to the backend class before the run.
         script_path = self.accscript_edit.text().strip()
         if script_path:
@@ -2500,7 +3049,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 QtWidgets.QMessageBox.warning(
                     self, "Script template unreadable",
                     "Could not read %s:\n%s" % (script_path, exc))
-                return None
+                return False
         else:
             engine.AcCoreConsoleBackend.script_override = None
         engine.AcCoreConsoleBackend.language = (
@@ -2514,8 +3063,10 @@ class MainWindow(QtWidgets.QMainWindow):
         engine.AcCoreConsoleBackend.CALIBRATE = self.calib_cb.isChecked()
         engine.AcadComBackend.window_mode = self.acadwin_combo.currentData()
         engine.AcCoreConsoleBackend.mode = self.accoremode_combo.currentData()
+        engine.AcCoreConsoleBackend.exe_override = (
+            self.acc_edit.text().strip() or None)
         engine.AcadComBackend.attach = self.attach_cb.isChecked()
-        engine.AcadComBackend.recycle_after = self.recycle_spin.value()
+        engine.AcadComBackend.recycle_after = self.acadrecycle_spin.value()
         # 0.5.2.  These three must also appear in engine.BACKEND_SETTING_KEYS
         # or they will not survive the 'spawn' boundary into the workers --
         # test_gui.check_setting_keys_cover_gui() enforces that.
@@ -2525,38 +3076,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.probe_spin.value())
         oda = self.oda_edit.text().strip()
         engine.OdaEzdxfBackend.exe_override = oda or None
-        cmd = self.acccmd_edit.text().strip()
-        if cmd:
-            engine.AcCoreConsoleBackend.command = cmd
-        self._apply_log_settings()
-
-        out_root = Path(out_text).expanduser().resolve()
-        archive = None
-        if self.archive_cb.isChecked():
-            archive = (self.archive_edit.text().strip()
-                       or str(self._default_archive_path()))
-
-        return {
-            "sources": self._sources,
-            "in_root": self._in_root(),
-            "out_root": out_root,
-            "chain": chain,
-            "spec": self._spec(),
-            "flat": self.rb_flat.isChecked(),
-            "timeout": float(self.timeout_spin.value()),
-            "skip_existing": self.skip_cb.isChecked(),
-            "workers": resolve_worker_count(
-                self.par_combo.currentData(),
-                self.core_pct_spin.value(),
-                self.jobs_spin.value()),
-            "recycle_after": self.recycle_spin.value(),
-            "write_manifest": self.manifest_cb.isChecked(),
-            "merge_path": (str(out_root / "merged.pdf")
-                           if self.merge_cb.isChecked() else None),
-            "merge_bookmarks": self.bookmark_combo.currentData(),
-            "archive_path": archive,
-            "archive_format": self.archive_fmt.currentData(),
-        }
+        engine.AcCoreConsoleBackend.command = self.acccmd_combo.currentData()
+        engine.ImageBackend.MAX_OUTPUT_DPI = float(self.imgdpi_spin.value())
+        engine.ImageBackend.lossless_images = self.imglossless_cb.isChecked()
+        return True
 
     def dry_run(self) -> None:
         """Show what would be produced, without converting anything."""
@@ -2585,11 +3108,22 @@ class MainWindow(QtWidgets.QMainWindow):
             self._log("... and %d more" % (len(opts["sources"]) - 500))
         self.statusBar().showMessage("Dry run complete - nothing was written")
 
-    def start_run(self) -> None:
-        """Kick off the conversion on a worker thread."""
-        opts = self._validate()
+    def start_run(self, _checked: bool = False, *,
+                  only: Optional[List[Path]] = None) -> None:
+        """Kick off the conversion on a worker thread.
+
+        *only* converts just those files, with four times the limit: it is
+        how the Set aside tab starts a run.
+        """
+        opts = self._validate(only)
         if not opts:
             return
+        self.save_memory()
+        self.active.clear()
+        if only is None:
+            self.aside.clear()
+        self._count_aside()
+        self.lower_tabs.setCurrentWidget(self.active)
 
         self.table.setRowCount(0)
         self.progress.setRange(0, len(opts["sources"]))
@@ -2601,6 +3135,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self.on_progress)
+        self._worker.event.connect(self.on_event)
         self._worker.message.connect(self._log)
         self._worker.finished.connect(self.on_finished)
         self._thread.start()
@@ -2615,6 +3150,65 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         if self._worker is not None:
             self._worker.cancel()
+
+    # -- single files -------------------------------------------------
+    def _skip_file(self, source: str) -> None:
+        if self._worker is not None:
+            self._worker.control.skip(source)
+
+    def _retry_files(self, sources: list) -> None:
+        """'Try now' on the Set aside tab, during or after a run."""
+        if self._worker is not None:
+            for source in sources:
+                self._worker.control.retry(source)
+            return
+        here = [Path(s) for s in sources if os.path.isfile(s)]
+        if here:
+            self.start_run(only=here)
+
+    def _forget_files(self, sources: list) -> None:
+        if self._worker is not None:
+            for source in sources:
+                self._worker.control.forget(source)
+        self._count_aside()
+
+    def _count_aside(self) -> None:
+        """Show the number of waiting files on the tab itself."""
+        n = self.aside.table.rowCount()
+        self.lower_tabs.setTabText(
+            self.lower_tabs.indexOf(self.aside),
+            "Set aside (%d)" % n if n else "Set aside")
+
+    @Slot(dict)
+    def on_event(self, event: dict) -> None:
+        """Something happened to one file."""
+        kind, source = event["kind"], event.get("source", "")
+        if kind == "started":
+            self.active.start(source, event["label"])
+            if event.get("second_try"):
+                self.aside.put(source, "being tried again", "")
+        elif kind == "stage":
+            self.active.stage(source, event["text"], event["fraction"])
+        elif kind == "later":
+            self.active.end(source)
+        elif kind == "set-aside":
+            self.active.end(source)
+            self.aside.put(source, "waiting", event["reason"])
+        elif kind == "retrying":
+            self.aside.put(source, "next in line", "")
+        elif kind == "finished":
+            self.active.end(source)
+            if event["row"]["status"] == "set-aside":
+                self.aside.put(source, "not converted",
+                               event["row"]["message"])
+            else:
+                self.aside.remove(source)
+        elif kind == "pass":
+            self._log("Pass %d of %d, %s: %d drawing(s)" % (
+                event["number"], event["of"], event["label"],
+                event["count"]))
+        if kind != "stage":
+            self._count_aside()
 
     @Slot(int, int, dict)
     def on_progress(self, done: int, total: int, row: dict) -> None:
@@ -2634,8 +3228,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_finished(self, rows: list, seconds: float, cancelled: bool) -> None:
         stats = engine.summarise(rows) if rows else {}
         summary = (
-            "%d converted, %d skipped, %d failed -> %d PDF(s) in %.1f s"
-            % (stats.get("ok", 0), stats.get("skipped", 0),
+            "%d converted, %d incomplete, %d already there, %d set aside, "
+            "%d failed -> %d PDF(s) in %.1f s"
+            % (stats.get("ok", 0), stats.get("partial", 0),
+               stats.get("skipped", 0), stats.get("set_aside", 0),
                stats.get("failed", 0), stats.get("pdfs", 0), seconds)
         )
         if cancelled:
@@ -2652,12 +3248,38 @@ class MainWindow(QtWidgets.QMainWindow):
             self._thread.wait()
             self._thread = None
         self._worker = None
+        self.active.clear()
+        self._count_aside()
+        if self.aside.table.rowCount():
+            self.lower_tabs.setCurrentWidget(self.aside)
+            self._log("%d file(s) set aside. 'Try selected now' on the Set "
+                      "aside tab converts them; the list is also in %s in "
+                      "the output folder." % (self.aside.table.rowCount(),
+                                              runner.SET_ASIDE_FILE))
+        else:
+            self.lower_tabs.setCurrentWidget(self.table)
 
     def _set_running(self, running: bool) -> None:
         self.run_btn.setEnabled(not running)
         self.dry_btn.setEnabled(not running)
         self.cancel_btn.setEnabled(running)
-        self.tabs.setEnabled(not running)
+        for i in range(self.tabs.count()):
+            for child in self.tabs.widget(i).findChildren(QtWidgets.QWidget):
+                # Settings are fixed for a run; the number at once is not.
+                # The text field inside a number box belongs to that box.
+                if child is not self.jobs_spin and not isinstance(
+                        child.parent(), (QtWidgets.QAbstractSpinBox,
+                                         QtWidgets.QComboBox)) \
+                        and isinstance(child, (
+                            QtWidgets.QAbstractButton, QtWidgets.QComboBox,
+                            QtWidgets.QAbstractSpinBox, QtWidgets.QLineEdit,
+                            QtWidgets.QListWidget)):
+                    if running:
+                        child.setProperty("d2p_was", child.isEnabled())
+                        child.setEnabled(False)
+                    elif child.property("d2p_was") is not None:
+                        child.setEnabled(bool(child.property("d2p_was")))
+                        child.setProperty("d2p_was", None)
 
     def _add_row(self, row: dict) -> None:
         """Append one manifest row to the results table, colour-coded."""
@@ -2668,13 +3290,18 @@ class MainWindow(QtWidgets.QMainWindow):
             row["status"],
             str(row.get("entity_count", "")),
             row.get("backend", ""),
-            row.get("message", ""),
+            " | ".join(x for x in (
+                ("MISSING: " + row["problems"]) if row.get("problems")
+                else "", row.get("page", ""), row.get("text", ""),
+                row.get("notes", ""), row.get("message", "")) if x),
         ]
         colour = {
             "ok": QtGui.QColor(46, 140, 62),
+            "partial": QtGui.QColor(200, 120, 30),
             "failed": QtGui.QColor(190, 60, 60),
             "retry-pending": QtGui.QColor(190, 140, 40),   # amber, not red
             "skipped": QtGui.QColor(140, 140, 140),
+            "set-aside": QtGui.QColor(130, 90, 190),
         }.get(row["status"])
         for col, text in enumerate(cells):
             item = QtWidgets.QTableWidgetItem(text)
@@ -2698,6 +3325,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._thread.wait(5000)
         if self._log_window is not None:
             self._log_window.close()
+        self.save_memory()
         event.accept()
 
 

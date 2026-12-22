@@ -23,7 +23,13 @@ import shutil
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pathlib import Path                     # noqa: E402
-from qtpy import QtWidgets                   # noqa: E402
+
+os.environ.setdefault("QT_PREFERRED_BINDING", "PySide6")
+# The window remembers its settings; the tests must not touch the real ones.
+import tempfile                              # noqa: E402
+_SETTINGS = tempfile.mkdtemp(prefix="d2p_gui_")
+os.environ["DWG2PDF_SETTINGS"] = os.path.join(_SETTINGS, "settings.ini")
+from Qt import QtWidgets                     # noqa: E402
 
 import dwg2pdf as engine                     # noqa: E402
 
@@ -144,7 +150,7 @@ def check_engine_fix_coverage() -> None:
     chk("the GUI calls engine.run_batch() (0.4.5)",
         "engine.run_batch(" in src)
     chk("it passes a cancel hook rather than owning the loop",
-        "should_cancel=lambda" in src)
+        "control=self.control" in src)
     chk("it passes a progress callback", "progress=on_progress" in src)
     chk("the duplicated serial loop is gone",
         "def _run_serial" not in code)
@@ -243,6 +249,8 @@ CLI_ONLY_FLAGS = {
     "--version": "the window shows the revision in its title bar",
     "--probe": "the Engine tab has a live backend probe panel instead",
     "--dry-run": "the output preview pane is a continuous dry run",
+    "--landscape": "older spelling of --orientation landscape",
+    "--from-list": "the button 'Add from list...' on the first tab",
 }
 
 
@@ -324,7 +332,7 @@ def check_new_controls_present() -> None:
         ("device_edit", "--acad-device"),
         ("probe_spin", "--acad-probe-timeout"),
         ("oda_edit", "--oda-exe"),
-        ("acccmd_edit", "--accore-command"),
+        ("acccmd_combo", "--accore-command"),
         ("imgdpi_spin", "--image-max-dpi"),
         ("imglossless_cb", "--image-lossless"),
         ("verboselibs_cb", "--verbose-libs"),
@@ -333,6 +341,225 @@ def check_new_controls_present() -> None:
         chk("%s exists and emits %s" % (widget, flag),
             ("self.%s = " % widget) in gui_src and flag in gui_src)
 
+
+
+def _change(widget):
+    """Move a control to another value; ``None`` if it cannot be moved."""
+    if isinstance(widget, QtWidgets.QComboBox):
+        if widget.count() < 2:
+            return None
+        widget.setCurrentIndex((widget.currentIndex() + 1) % widget.count())
+    elif isinstance(widget, QtWidgets.QAbstractButton):
+        widget.setChecked(not widget.isChecked())
+    elif isinstance(widget, QtWidgets.QLineEdit):
+        widget.setText("deu" if "lang" in (widget.toolTip() or "")
+                       else "x1.pc3")
+    elif isinstance(widget, QtWidgets.QDoubleSpinBox):
+        widget.setValue(widget.value() + 2 * widget.singleStep())
+    else:
+        widget.setValue(widget.value() + 1 if widget.value()
+                        < widget.maximum() else widget.value() - 1)
+    return True
+
+
+def check_controls_reach_the_engine(win) -> None:
+    """Move every control and look at what the ENGINE then holds.
+
+    The check this replaces looked for the flag's name in the source text.
+    It passed 0.5.2 with two controls that were never put on the window, one
+    that accepted only values the engine refuses, and one that was replaced
+    by another control of the same name.
+
+    Here each control is moved on its own.  The command line the window
+    shows is then given to the engine's own parser, and both routes must end
+    in the same page options and the same backend settings.
+    """
+    import shlex
+
+    #: Controls that steer the window or the end of a run, not the engine.
+    window_only = {"backend_combo", "acadworkers_spin",
+                   "secondtry_cb", "archive_cb", "archive_fmt",
+                   "bookmark_combo", "jobs_spin", "core_pct_spin",
+                   "accscript_edit", "preset_combo", "oda_edit"}
+    off_window = [n for n, w in win._remembered() if w.window() is not win]
+    chk("every control is on the window %s" % (off_window or ""),
+        not off_window)
+
+    def state_from_window():
+        win._apply_engine_settings()
+        return win._spec(), engine.backend_settings()
+
+    def state_from_command():
+        words = shlex.split(win.command_view.toPlainText(), posix=True)[2:]
+        args = engine.build_parser().parse_args(words)
+        error = engine.apply_args(args)
+        assert error is None, error
+        return engine.spec_from_args(args), engine.backend_settings()
+
+    names = [n for n, _w in win._remembered() if n not in window_only]
+    silent, different = [], []
+    for name in names:
+        widget = getattr(win, name)
+        before_text = win.command_view.toPlainText()
+        if not widget.isEnabled() or _change(widget) is None:
+            continue
+        win._update_command()
+        if win.command_view.toPlainText() == before_text:
+            silent.append(name)
+        try:
+            theirs = state_from_command()
+        except (SystemExit, AssertionError) as exc:
+            different.append("%s: refused (%s)" % (name, exc))
+            continue
+        ours = state_from_window()
+        if ours != theirs:
+            different.append(name)
+    for line in different:
+        print("     window and command line disagree after: %s" % line)
+    chk("moving any control changes the command (%d moved) %s"
+        % (len(names), silent or ""), not silent)
+    chk("window and command line give the engine the same settings",
+        not different)
+
+
+def check_memory_and_new_set(app) -> None:
+    """Folders and options come back; a new set starts clean."""
+    root = Path(_SETTINGS)
+    src, out = root / "drawings", root / "pdf"
+    src.mkdir(exist_ok=True)
+    shutil.copy("dwg_samples/v.dwg", src / "v.dwg")
+    first = gui.MainWindow()
+    first.new_set()                  # an earlier window may have saved some
+    first._append_input(str(src))
+    first.out_edit.setText(str(out))
+    first.paper_combo.setCurrentIndex(first.paper_combo.findData("ANSI_E"))
+    first.jobs_spin.setValue(3)
+    first._note_folder("source", str(src))
+    first.close()
+    app.processEvents()
+
+    second = gui.MainWindow()
+    chk("the source folder is remembered",
+        [str(p) for p in second._input_paths()] == [str(src)])
+    chk("the target folder is remembered", second.out_edit.text() == str(out))
+    chk("the options are remembered",
+        second.paper_combo.currentData() == "ANSI_E"
+        and second.jobs_spin.value() == 3)
+    chk("the file dialogs open where they were last used",
+        second._last_folder("source") == str(src))
+    second._add_row({"source": "a.dwg", "status": "ok"})
+    second.new_set()
+    chk("a new set starts empty",
+        second.in_list.count() == 0 and second.out_edit.text() == ""
+        and second.table.rowCount() == 0 and not second._sources)
+    chk("a new set keeps the options",
+        second.paper_combo.currentData() == "ANSI_E")
+    second.close()
+    Path(os.environ["DWG2PDF_SETTINGS"]).write_text("[options]\njobs_spin=x\n")
+    third = gui.MainWindow()
+    chk("a damaged settings file does not stop the window",
+        third.jobs_spin.value() >= 1)
+    third.close()
+    os.unlink(os.environ["DWG2PDF_SETTINGS"])
+
+
+def check_skip_and_queue(app) -> None:
+    """Drive a real run: watch the bars, press Skip, use the queue.
+
+    The engines come from test_runner.py: a drawing with "hang" in its name
+    never finishes, "slowonce" only hangs the first time.
+    """
+    import test_runner
+
+    folder = test_runner.setup()
+    src = folder / "in"
+    src.mkdir()
+    for name in ("hang-a", "slowonce-b", "work-c", "work-d", "work-e"):
+        (src / (name + ".dwg")).write_bytes(b"AC1015")
+    win = gui.MainWindow()
+    win.new_set()
+    win.resize(1200, 900)
+    win.show()
+    win.archive_cb.setChecked(False)
+    win.secondtry_cb.setChecked(False)
+    win.ocr_combo.setCurrentIndex(win.ocr_combo.findData("off"))
+    win.jobs_spin.setValue(3)
+    win._append_input(str(src))
+    win.out_edit.setText(str(folder / "out"))
+    real = engine.select_backend_chain
+    engine.select_backend_chain = \
+        lambda *a, **k: [engine.BACKENDS_BY_NAME["first"]]
+
+    def wait(until, seconds=20.0) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            app.processEvents()
+            if until():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def line(part):
+        return next((v for k, v in win.active.lines.items() if part in k),
+                    None)
+    try:
+        win.start_run()
+        chk("each running file has its own line",
+            wait(lambda: line("hang-a") and line("slowonce-b")))
+        chk("its bar follows the stages",
+            wait(lambda: line("hang-a")["bar"].value() == 50))
+        wait(lambda: win.table.rowCount() == 3)
+        app.processEvents()
+        win.grab().save("gui_converting.png")
+        chk("the settings are locked, the number at once is not",
+            not win.paper_combo.isEnabled() and win.jobs_spin.isEnabled()
+            and win.jobs_spin.lineEdit().isEnabled())
+        chk("the other files are not held up", win.table.rowCount() == 3)
+        line("hang-a")["button"].click()
+        line("slowonce-b")["button"].click()
+        chk("Skip ends the run of a hanging file",
+            wait(lambda: win._thread is None))
+        chk("skipped files are on the Set aside tab",
+            len(win.aside.sources()) == 2
+            and win.lower_tabs.currentWidget() is win.aside
+            and "(2)" in win.lower_tabs.tabText(
+                win.lower_tabs.indexOf(win.aside)))
+        chk("the settings are open again", win.paper_combo.isEnabled())
+        win.grab().save("gui_set_aside.png")
+        win.aside.table.selectRow([
+            "slowonce" in s for s in win.aside.sources()].index(True))
+        win.aside.now_btn.click()
+        chk("'Try selected now' converts it",
+            wait(lambda: win._thread is None and win.aside.table.rowCount()
+                 == 1) and (folder / "out" / "slowonce-b.pdf").is_file())
+        win.aside.table.selectRow(0)
+        win.aside.drop_btn.click()
+        chk("'Remove selected' takes a file off the list",
+            win.aside.table.rowCount() == 0)
+        win.start_run()
+        wait(lambda: line("hang-a"))
+        win.cancel_btn.click()
+        chk("Cancel ends the run at once", wait(
+            lambda: win._thread is None, 6))
+        # And straight on to another folder in the same window.
+        other = folder / "in2"
+        other.mkdir()
+        (other / "work-z.dwg").write_bytes(b"AC1015")
+        win.new_set()
+        win._append_input(str(other))
+        win.out_edit.setText(str(folder / "out2"))
+        win.archive_cb.setChecked(False)
+        win.start_run()
+        chk("a second set converts without a restart",
+            wait(lambda: win._thread is None and win.table.rowCount() == 1)
+            and (folder / "out2" / "work-z.pdf").is_file())
+    finally:
+        engine.select_backend_chain = real
+        os.environ.pop("DWG2PDF_PLUGIN", None)
+        if win._worker is not None:
+            win._worker.cancel()
+            wait(lambda: win._thread is None, 10)
+        win.close()
 
 
 def run_test() -> int:
@@ -401,8 +628,10 @@ def run_test() -> int:
     print("  found:", w.found_label.text())
     chk("two folders scanned into 8 drawings",
         "8 file(s)" in w.found_label.text())
-    chk("image checkbox present and off by default",
-        hasattr(w, "images_cb") and not w.images_cb.isChecked())
+    chk("image checkbox present and on by default (0.6.0)",
+        hasattr(w, "images_cb") and w.images_cb.isChecked())
+    w.images_cb.setChecked(False)
+    w.scan_inputs()
     chk("no image count shown while images are off",
         "image(s)" not in w.found_label.text())
     chk("input list shows both folders", w.in_list.count() == 2)
@@ -432,7 +661,8 @@ def run_test() -> int:
     app.processEvents()
     cmd = w.command_view.toPlainText()
     chk("command shows --trim-outliers", "--trim-outliers" in cmd)
-    chk("command shows --paper AUTO", "--paper AUTO" in cmd)
+    chk("AUTO is the default, so the command does not repeat it",
+        "--paper" not in cmd and w._spec().paper == "AUTO")
     chk("layouts auto is implicit (not in the command)",
         "--layouts" not in cmd)
     chk("command shows --workers", "--workers" in cmd)
@@ -533,6 +763,11 @@ def run_test() -> int:
     check_cli_gui_parity()
     check_setting_keys_cover_gui()
     check_new_controls_present()
+    probe = gui.MainWindow()
+    check_controls_reach_the_engine(probe)
+    probe.deleteLater()
+    check_memory_and_new_set(app)
+    check_skip_and_queue(app)
     check_log_noise_is_filtered()
     w.grab().save("gui2_results.png")
 

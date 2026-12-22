@@ -177,10 +177,14 @@ def test_large_scans() -> None:
 
     import resource
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    # The order matters only while a cap reduces the image.  Since 0.6.0 the
+    # default keeps every pixel, so the cap is set here.
+    engine.ImageBackend.MAX_OUTPUT_DPI = 200.0
     result = engine.ImageBackend(timeout=300).convert(
         big, OUT, engine.PageSpec(paper="AUTO"))
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     chk("a 244 MP scan converts", result.status == "ok")
+    engine.ImageBackend.MAX_OUTPUT_DPI = 0.0
 
     # 732 MB was the RGB-first cost of the original code; anything near it
     # means the downsample-before-convert ordering has been lost.

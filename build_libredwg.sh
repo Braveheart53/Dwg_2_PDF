@@ -1,44 +1,41 @@
 #!/usr/bin/env bash
-# Build GNU LibreDWG from source — the DWG decoder behind the `libredwg+ezdxf`
-# backend of dwg2pdf.py.  Revision 0.1.0.
+# Rebuild the bundled DWG decoder (GNU LibreDWG) from source.  Revision 0.2.0.
 #
-# Why build rather than install a package:
-#   * Debian/Ubuntu carry no libredwg-tools package.
-#   * conda-forge's libredwg is 0.11.3876, uploaded 2020-11-17 — six years
-#     behind. This builds 0.14.x.
+#   ./build_libredwg.sh            Linux program, static
+#   ./build_libredwg.sh windows    Windows programs, needs mingw-w64
 #
-# THE ONE TRAP: the `jsmn` JSON parser is a git submodule. Without it the
-# build dies at `src/in_json.c:54: fatal error: ../jsmn/jsmn.h`. `--recursive`
-# on the clone (or the explicit submodule step below) is not optional.
+# Only needed to update vendor/; dwg2pdf comes with both already built.
 #
-# Verified on Ubuntu 24.04 / gcc 13 / cmake 3.28, 2 cores, ~4 minutes.
+# Two traps:
+#   * the jsmn parser is a git submodule; without it the build stops at
+#     in_json.c
+#   * LIBREDWG_DISABLE_WRITE leaves reedsolomon.c out of the library although
+#     the reader needs it, so it is added by hand below
 set -euo pipefail
-
-PREFIX="${PREFIX:-/usr/local}"
-SRC="${SRC:-/tmp/libredwg}"
-
-echo "==> dependencies"
-apt-get update -qq || true
-apt-get install -y -qq git cmake gcc make perl pkg-config
-
-echo "==> clone (with submodules — see THE ONE TRAP above)"
-[ -d "$SRC" ] || git clone --depth 1 --recursive https://github.com/LibreDWG/libredwg.git "$SRC"
+COMMIT="${COMMIT:-958072b601fdce976b7714818582c5696c3198d2}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+SRC="${SRC:-$HERE/build-libredwg}"
+[ -d "$SRC" ] || git clone https://github.com/LibreDWG/libredwg.git "$SRC"
 cd "$SRC"
-git submodule update --init --depth 1        # belt and braces
-
-echo "==> configure"
-cmake -B build -DCMAKE_BUILD_TYPE=Release \
-               -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-               -DLIBREDWG_LIBONLY=OFF \
-               -DBUILD_SHARED_LIBS=ON
-
-echo "==> build (this is the slow part)"
-cmake --build build -j "$(nproc)"
-
-echo "==> install"
-cmake --install build
-ldconfig || true
-
-echo "==> verify"
-dwg2dxf --version
-echo "OK — dwg2pdf.py --probe should now list the libredwg+ezdxf backend."
+git checkout -q "$COMMIT"
+git submodule update --init --depth 1
+git describe --tags --long > .version
+if [ "${1:-linux}" = windows ]; then
+  CC=x86_64-w64-mingw32-gcc; AR=x86_64-w64-mingw32-ar; OUT=libredwg-win64; EXT=.exe
+  EXTRA=(-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=$CC -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres)
+  TOOLS="dwg2dxf dwgread dwglayers"
+else
+  CC=gcc; AR=ar; OUT=libredwg-linux-x64; EXT=
+  EXTRA=(-DCMAKE_EXE_LINKER_FLAGS=-static)
+  TOOLS="dwg2dxf dwgread"
+fi
+cmake -B "build-$OUT" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS="-O1 -g0 -w" \
+      -DLIBREDWG_LIBONLY=OFF -DBUILD_SHARED_LIBS=OFF -DDISABLE_WERROR=ON \
+      -DLIBREDWG_DISABLE_WRITE=ON "${EXTRA[@]}"
+cmake --build "build-$OUT" -j "$(nproc)" --target redwg
+$CC -O1 -w -I"build-$OUT/src" -I"build-$OUT" -Isrc -Iinclude -c src/reedsolomon.c -o "build-$OUT/rs.o"
+$AR r "$(find "build-$OUT" -name libredwg.a)" "build-$OUT/rs.o"
+cmake --build "build-$OUT" -j "$(nproc)" --target $TOOLS
+for t in $TOOLS; do cp "$(find "build-$OUT" -maxdepth 2 -type f -name "$t$EXT")" "$HERE/vendor/$OUT/"; done
+strip "$HERE/vendor/$OUT/"* 2>/dev/null || true
+echo "Done: vendor/$OUT"

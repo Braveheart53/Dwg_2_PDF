@@ -1,0 +1,44 @@
+# mamba environment for dwg2pdf 0.6 (command line and window), Python 3.12
+#
+#   mamba env create -f environment-dwg2pdf-py312.yml
+#   mamba activate dwg2pdf-py312
+#   python dwg2pdf_gui.py
+#
+# Works on Windows and Linux.  Nothing else has to be installed: the DWG
+# decoder and the English OCR data are in vendor/.  AutoCAD, if present, is
+# found by itself and used only as the last resort.
+#
+# Checked on 2026-12-22 with pip's resolver: every package below has a build
+# for Python 3.12 on Windows x64 and Linux x64.
+# The environment itself has not been created on a Windows machine yet.
+name: dwg2pdf-py312
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      # --- needed ---------------------------------------------------------
+      - ezdxf>=1.4.5         # DXF reading and drawing
+      - pymupdf>=1.26        # PDF writing, bookmarks, built-in Tesseract
+      - numpy                # hidden-line removal, page checks
+      - pillow>=10           # image files
+      - ezdwg>=0.24          # second DWG reader, for files LibreDWG refuses
+      # --- the window -----------------------------------------------------
+      - Qt.py>=2.0           # abstraction layer; import name is Qt, not qtpy
+      - PySide6>=6.8         # the Qt binding it is written for
+      # --- recommended ----------------------------------------------------
+      - psutil               # stops a skipped file's helpers for certain
+      - pyvips>=2.2          # large scans in a tenth of the memory
+      - pyvips-binary
+      - py7zr                # 7z packaging without a 7-Zip installation
+      - threadpoolctl>=3.5   # keeps libraries from starting extra threads
+      # --- OCR for scans and images ----------------------------------------
+      - rapidocr>=3
+      # Exactly ONE onnxruntime package may be installed.  For a graphics
+      # card replace the next line:
+      #   AMD or nVidia, Windows:   onnxruntime-directml
+      #   nVidia (CUDA):            onnxruntime-gpu
+      - onnxruntime-gpu
+      # --- Windows only ---------------------------------------------------
+      - pywin32; sys_platform == "win32"   # full AutoCAD over COM
