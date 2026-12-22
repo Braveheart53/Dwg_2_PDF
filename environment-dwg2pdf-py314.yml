@@ -39,6 +39,6 @@ dependencies:
       # card replace the next line:
       #   AMD or nVidia, Windows:   onnxruntime-directml
       #   nVidia (CUDA):            onnxruntime-gpu
-      - onnxruntime
+      - onnxruntime-gpu
       # --- Windows only ---------------------------------------------------
       - pywin32; sys_platform == "win32"   # full AutoCAD over COM
