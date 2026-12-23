@@ -38,13 +38,27 @@ can convert.
 \subsection{Installation}
 Unpack the release and create the Python environment with mamba:
 \begin{verbatim}
-mamba env create -f environment-dwg2pdf-py314.yml
+mamba env create -f env/environment-dwg2pdf-py314.yml
 mamba activate dwg2pdf-py314
 python dwg2pdf_gui.py
 \end{verbatim}
 There is one file each for Python 3.12, 3.14 and 3.15. Use 3.14 or 3.12 if you convert scans: the better
-OCR engine has no build for 3.15 yet. The DWG decoder and the English OCR data are in the \cmd{vendor}
+OCR engine has no build for 3.15 yet. Files ending in \cmd{-directml} and \cmd{-cuda} are for OCR on a graphics
+card, see Section~\ref{sec:ocr}. The DWG decoder and the English OCR data are in the \cmd{vendor}
 folder, so nothing else has to be installed.
+
+\subsection{What is in the folder}
+\begin{center}\small
+\begin{tabular}{@{}lp{0.68\linewidth}@{}}\toprule
+Name & What it is\\\midrule
+\cmd{dwg2pdf\_gui.py} & The window. Start this one.\\
+\cmd{dwg2pdf.py} & The command line, and the engine of both.\\
+\cmd{env} & Environment files for mamba.\\
+\cmd{support} & Modules the two programs use, and tools for maintenance. Nothing here has to be started by hand.\\
+\cmd{testing} & \cmd{run\_tests.py} checks the whole program; \cmd{check\_output.py} checks a finished folder; \cmd{ocr\_speed.py} times OCR on your computer.\\
+\cmd{vendor} & LibreDWG for Windows and Linux, English OCR data.\\
+\cmd{Documentation} & This manual, its source and figures; \cmd{history} has the notes on older versions.\\
+\bottomrule\end{tabular}\end{center}
 
 \subsection{First conversion}
 \begin{enumerate}
@@ -62,6 +76,16 @@ The box at the bottom of the window always shows the command that does the same 
 \begin{figure}[ht]\centering
 \includegraphics[width=0.80\linewidth]{figures/window_converting.png}
 \caption{Three files are being converted. Each has its own bar and Skip button.}\label{fig:run}
+\end{figure}
+
+\subsection{Help for every control}
+Press \textbf{F1} with the mouse over a control, or right-click it and choose \textbf{What is this?} A small window
+says what the control does, its default, what it is set to, and the command-line option that does the same.
+\textbf{Help} $\rightarrow$ \textbf{What is this?} (Shift+F1) does it for the control you click next, without changing it.
+
+\begin{figure}[ht]\centering
+\includegraphics[width=0.52\linewidth]{figures/window_help.png}
+\caption{Pop-up help for the page size.}
 \end{figure}
 
 \subsection{While it runs}
@@ -84,6 +108,17 @@ The box at the bottom of the window always shows the command that does the same 
 \textbf{Start a new set} (Ctrl+N) clears files, filters, results and output folder, and keeps the options.
 The window also remembers folders and options between sessions, and file dialogs open where they were last
 used.
+
+\subsection{Running a folder again}\label{sec:again}
+With \textbf{Skip already-converted} (\cmd{-{}-skip-existing}) a drawing is left alone when its PDF is newer than the
+drawing. Every PDF names the version that made it, in the document property \emph{Creator}. If a later version
+corrected something that pages show, the older PDF is made again, and the \emph{notes} column says so. Clear
+\textbf{Redo pages from older versions} (\cmd{-{}-keep-old}) to leave them. PDFs from other programs, such as a
+sheet you plotted from AutoCAD yourself, are not judged. No file is deleted: a page that an older version wrote
+for another layout stays in the folder, and the \emph{notes} column names it.
+
+On the command line, \textbf{Ctrl+C} ends a run in good order: pages being moved are finished and the list of results is
+written. A second Ctrl+C stops at once. The same command with \cmd{-{}-skip-existing} goes on from there.
 
 \subsection{Files left over}
 Drawings that were never finished are listed in \cmd{dwg2pdf\_set\_aside.txt} in the output folder.
@@ -118,11 +153,20 @@ Engine & What it is\\\midrule
 Status & Meaning\\\midrule
 \cmd{ok} & The page is complete.\\
 \cmd{partial} & There is a page, but something is missing. The \emph{problems} column says what: a view that cannot be drawn, a drawing that stops before its end, polylines without points, a blank page.\\
-\cmd{skipped} & Already converted, and the PDF is newer than the drawing.\\
+\cmd{skipped} & Already converted, and the PDF is newer than the drawing. If the page is incomplete, the \emph{problems} column still says so.\\
 \cmd{set-aside} & Skipped by you, or past the time limit, also on the second try.\\
 \cmd{failed} & No engine could convert it. The \emph{message} column has the reason of each.\\
 \bottomrule\end{tabular}\end{center}
 \cmd{manifest.csv} and \cmd{manifest.json} in the output folder hold one line per drawing.
+
+\subsection{Checking a large run}
+\begin{verbatim}
+python testing/check_output.py PDFS
+\end{verbatim}
+opens every PDF in the folder and writes \cmd{dwg2pdf\_check.md}, a summary with the pages worth a look and why,
+\cmd{dwg2pdf\_check.csv} with all measurements, and small pictures of the listed pages. It lists pages that are
+incomplete, empty, much smaller than their sheet, past the extents AutoCAD stored, or without text or bookmark.
+A listed page is not necessarily wrong, and a page that is not listed was only checked for these things.
 
 \subsection{One process per file}
 \begin{figure}[ht]\centering
@@ -132,7 +176,8 @@ Status & Meaning\\\midrule
 \end{figure}
 This is what lets Skip, Cancel and the time limit stop a file at any moment. An engine that hangs or
 crashes costs only that engine on that file. A worker writes into a folder of its own and moves the
-finished PDF into place in one step, so a half-written PDF never appears.
+finished PDF into place in one step, so a half-written PDF never appears, and a drawing with several layouts has all
+of its pages or none.
 
 \section{The page}
 \subsection{Which layout}
@@ -150,14 +195,28 @@ border measures $w\mu/S$ by $h\mu/S$, so its ratios to a sheet of $W \times H$ m
 A border is drawn a little inside its sheet, and lettering may reach slightly past it. The sheet is accepted
 when
 \begin{equation}
-  0.88 \le r_w,\, r_h \le 1.02 \quad\text{and}\quad |r_w - r_h| \le 0.06 ,
+  0.86 \le r_w,\, r_h \le 1.02 \quad\text{and}\quad |r_w - r_h| \le 0.06 ,
 \end{equation}
 and among the accepted ones the smallest $|1-r_w| + |1-r_h|$ wins. $S=1$ is tried first, then the drawing's
 own dimension scale, then the usual drafting scales. \emph{Example:} a border of $43\times33$ inches gives
 $r_w = 43/44 = 0.977$ and $r_h = 33/34 = 0.971$ for ANSI~E, so the page is exactly $44\times34$ inches.
 
+Three rules settle what the ratios cannot:
+\begin{itemize}
+  \item \emph{The title block.} B and D have the same proportions, and so have A, C and E: a border of
+    $29.55\times19.55$ inches is D at $1\!:\!1$ as well as B at $1\!:\!2$. The letter under \emph{SIZE}, the letter
+    that leads the drawing number, and the stated scale are therefore tried first.
+  \item \emph{Sheets drawn too large.} Some sheets were drawn larger than the paper to keep one view at true
+    scale; $49.5\times38.25$ inches is ANSI~E times 1.125. On a layout such an outline is recognised when its
+    proportions agree with a standard sheet to one part in a thousand, up to four times its size.
+  \item \emph{ANSI F}, $40\times28$ inches, is among the sheets.
+\end{itemize}
+
 Without a match the page is fitted to the drawing at true size, up to \emph{Max page}. Any other entry in
 the list forces that sheet for all drawings.
+
+\textbf{Scans} keep the size they were scanned at: $n$ pixels at $d$ dots per inch are $n/d$ inches wide. They are
+not stretched to a standard sheet, so dimensions can still be measured on the page.
 
 \subsection{Views}
 A view on a sheet looks at the model from a direction $\hat n$ towards a target $\mathbf t$. AutoCAD's
@@ -176,6 +235,35 @@ height $H_f$ on the sheet, turned by the twist angle $\tau$, which places the po
 \end{equation}
 where $\mathbf c_f$ and $\mathbf c_v$ are the centres of the frame and of the view.
 
+\subsection{Thickness and height}\label{sec:height}
+Older drawings show a plate as a flat outline with a \emph{thickness}, at a height called \emph{elevation}. Seen from
+above only the outline shows. From any other direction the outline is drawn at both faces,
+\begin{equation}
+  \mathbf p_i \quad\text{and}\quad \mathbf p_i + T\,\hat e ,
+\end{equation}
+with thickness $T$ and extrusion direction $\hat e$, and joined at every corner; a circle is joined where its side
+turns away from the viewer. LibreDWG writes zero for the height of outlines in R11/R12 files, so \cmd{dwg2pdf} reads
+the heights from the DWG itself and puts the outlines back.
+
+A solid (\cmd{SOLID}, \cmd{TRACE}) is filled only when it is seen square on, as in AutoCAD \cite{solid}. Otherwise its
+outline is drawn.
+
+\subsection{Nothing is left out silently}
+Objects that cannot be drawn without AutoCAD (3-D solids, regions, some objects of add-on programs), embedded
+tables and pictures (OLE), linked pictures and external drawings that are not beside the drawing make the page
+\cmd{partial}, and the \emph{problems} column names and counts them. If AutoCAD is installed, such a drawing goes on to it.
+
+\subsection{Layers}
+What AutoCAD would not plot is not drawn:
+\begin{itemize}
+  \item objects on layers that are switched off or frozen, also when they are frozen in one view only, and also inside blocks;
+  \item a block on a \emph{frozen} layer, with everything in it. If its layer is only switched \emph{off}, the
+    objects inside that have a visible layer of their own stay;
+  \item layers marked as not plotting, and \cmd{Defpoints}.
+\end{itemize}
+AutoCAD stores in each drawing how far its visible objects reach. If the page reaches past that, the
+\emph{notes} column says so, because something may be shown that AutoCAD hides.
+
 \subsection{Hidden lines}
 Views marked \emph{hide when plotting} are drawn without the lines that lie behind a face. On a line
 $\mathbf p(t) = \mathbf p_0 + t(\mathbf p_1 - \mathbf p_0)$ the distances $s_1, s_2, s_3$ to the three sides
@@ -188,11 +276,15 @@ and since each condition holds on one side of $t = -a/b$, the covered part is on
 What is left after removing all of them is drawn. The result is exact and stays a vector drawing.
 $\varepsilon$ keeps the edges of a face from being hidden by the face itself.
 
+What hides follows AutoCAD's rule \cite{hide}: faces and meshes, circles, solids, and the sides of objects with a
+thickness. Objects on a layer that is switched off, but not frozen, are not drawn and still hide what is behind
+them. Lettering is always drawn.
+
 \subsection{Resolution}
 \emph{Vector} is the default and the best quality there is: lines stay lines, and images keep every pixel.
 A number in dots per inch turns each page into one image, for viewers that struggle with very dense sheets.
 
-\section{Searchable text and OCR}
+\section{Searchable text and OCR}\label{sec:ocr}
 The text layer is invisible and lies on top of the page. The picture is never changed.
 \begin{itemize}
   \item \textbf{Drawings:} the strings are known, so they are written as they are, exactly over their
@@ -204,20 +296,40 @@ $N = 2\times10^{8}$ pixels, $d^2 A \le N$ gives the reading resolution
 \begin{equation}
   d = \min\left(300,\ \sqrt{\frac{N}{A}}\right) .
 \end{equation}
-The page is read in overlapping tiles, so memory stays bounded.
+The page is held once in grey, which takes at most 200\,MB for each file being read.
+
+RapidOCR looks for lines of lettering in overlapping tiles and joins pieces of the same line. Then it reads each
+line whole, in the direction that reads best, because side dimensions run upwards. If most of the lettering
+of a scan lies on its side, the page is turned to open upright. That only sets how the page is shown; the
+picture stays as it is. Choose an \emph{Orientation} other than \emph{Automatic} to prevent it.
 
 \begin{center}\small
-\begin{tabular}{@{}lccl@{}}\toprule
-Engine & Words read & Time per D-size sheet & Graphics card\\\midrule
-RapidOCR & 86\,\% and 98\,\% & 42\,s and 23\,s & AMD or nVidia\\
-Tesseract (built in) & 48\,\% and 57\,\% & 33\,s and 14\,s & no\\
+\begin{tabular}{@{}lccc@{}}\toprule
+Reader & Words read & Results that are right & Seconds per sheet\\\midrule
+RapidOCR & 962 of 990 (97\,\%) & 880 of 893 (99\,\%) & 14 to 35\\
+Tesseract (built in) & 692 of 990 (70\,\%) & 1027 of 1635 (63\,\%) & 13 to 34\\
 \bottomrule\end{tabular}\end{center}
-Measured on two drawings whose text is known, turned into images at 300 dots per inch, on one processor
+Measured on four drawings whose text is known, turned into images at 300 dots per inch, on one processor
 core. Old, faint or handwritten scans will read worse than this.
 
-\textbf{Graphics card.} Replace the package \cmd{onnxruntime} in the environment file with
-\cmd{onnxruntime-directml} (Windows, AMD or nVidia) or \cmd{onnxruntime-gpu} (nVidia). dwg2pdf then uses the
-card by itself. Only OCR can use one; the rest of the work has no arithmetic to hand over.
+\subsection{Speed and graphics card}
+Reading takes most of the time a scan needs. The processor cores are shared out: with $C$ cores and $N$ files at
+once, each page is read on $\lfloor C/N\rfloor$ cores, and the last files of a run get the cores that have become
+free. Two cores read a page 1.7 to 2.0 times as fast as one.
+
+A graphics card can do this part. Create the environment from one of these files instead:
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}\toprule
+File ends in & Card & System\\\midrule
+\cmd{-directml.yml} & AMD, nVidia or Intel & Windows\\
+\cmd{-cuda.yml} & nVidia & Windows and Linux\\
+\bottomrule\end{tabular}\end{center}
+dwg2pdf then uses the card by itself. For AMD cards on Linux there is no ready-made package. If the card fails
+during a run, the page is read by the processor and the log says so. To see what your card is worth:
+\begin{verbatim}
+python testing/ocr_speed.py SCAN.tif
+\end{verbatim}
+\textbf{This has not been tried on a graphics card yet.} Everything except OCR runs on the processor.
 
 \section{AutoCAD as the last resort}
 The core console runs a small AutoLISP program from the script file. It recognises the sheet as in
@@ -230,7 +342,8 @@ of the plot dialogue. If it fails, the \emph{message} column quotes AutoCAD's ow
 \textbf{Avoid working in AutoCAD during such a run.} The full AutoCAD is started as a private, hidden
 instance, but both share plotters and settings.
 
-\section{Results on the example drawings}
+\section{Results on the example files}
+\subsection{Drawings}
 \begin{figure}[ht]\centering
 \begin{tikzpicture}
 \begin{axis}[ybar,width=0.92\linewidth,height=6.4cm,bar width=15pt,ymin=0,ymax=122,
@@ -246,13 +359,35 @@ instance, but both share plotters and settings.
 \caption{105 drawings from the GBT and Q-band archives, by file format, without AutoCAD.}
 \end{figure}
 \begin{itemize}
-  \item 105 of 105 convert, none incomplete. Every page was looked at.
-  \item 87 were recognised as standard sheets; the other 18 were fitted to the drawing.
+  \item 105 of 105 convert.
+  \item 50 more, picked at random from the 1600 others, convert as well. One of them showed that versions 0.6.0 and
+    0.7.0 drew blocks on frozen layers. That is corrected; it changed 38 of the 155 pages.
+  \item 27 more, at least one from every kind of folder in the archive and the largest files, convert too: 182 in all.
+    They showed that outlines in R11/R12 files lost their height and their thickness (section~\ref{sec:height}). 28 of
+    the 182 drawings had outlines at a wrong height.
+  \item 24 of the 182 pages changed to the right standard sheet in version 0.8.0. Seven are still fitted: they have
+    notes outside the border, or several sheets in one file.
+  \item All 34\,476 visible strings of these drawings were compared with the text of the PDFs. Up to version 0.8.0,
+    1\,060 of them were missing, mostly parts lists on 20 sheets; now none is.
+  \item One drawing is \cmd{partial}: it has 3-D solids and regions.
+  \item No drawing reaches past the extents that AutoCAD stored in it. Two store no usable value and could not be
+    compared.
+  \item Of the first 105, 87 were recognised as standard sheets; the other 18 were fitted to the drawing.
   \item 87 to 117 seconds on two processor cores in repeated runs. Two files at once take half the time of one (48.1 against 95.1
     seconds for the 30 heaviest drawings); more than one per core gains nothing.
 \end{itemize}
-\textbf{Convert again:} PDFs that version 0.5.2 or older made from R11/R12 drawings. The decoder used then lost
-the points of polylines without saying so; 24 of the 26 that did convert change.
+\textbf{Convert again:} everything made before 0.8.1. Section~\ref{sec:again} describes how that happens by itself. Only
+images converted with 0.7.0 or later are unchanged.
+
+\subsection{Scans}
+74 black and white TIFF files of the GBT archive, 400 dots per inch, from $25\times17$ to $43\times28$ inches:
+\begin{itemize}
+  \item All 74 convert, and every page was looked at. Every pixel of the scan is kept.
+  \item On each of them, a search for its own drawing number finds it.
+  \item The file \cmd{121003\_03\_0 - Corrupted.tif} is damaged: its writing was interrupted, and image libraries refuse it. dwg2pdf
+    recovers 13\,312 of 17\,082 rows, 78\,\% of the sheet, turns it upright and marks it \cmd{partial}.
+  \item 52 to 56 seconds for all without OCR, 22 minutes with it, on two processor cores.
+\end{itemize}
 
 \section{When something goes wrong}
 {\small
@@ -263,6 +398,7 @@ Status \cmd{partial} & Read the \emph{problems} column. With AutoCAD installed t
 The page has the wrong size & Choose the sheet under Page Setup, Paper.\\[2pt]
 The drawing is tiny on its page & Tick \emph{Ignore stray far-flung entities} (Page Setup).\\[2pt]
 The model is shown instead of the sheet, or the reverse & Page Setup, Layouts.\\[2pt]
+An image is damaged & What can still be read is converted, and the status is \cmd{partial}.\\[2pt]
 Text cannot be found & Page Setup, Searchable text: not \emph{No text layer}. For scans install RapidOCR.\\[2pt]
 Memory runs short & Convert fewer files at once, or limit the resolution of image files.\\[2pt]
 ``\ldots is open in another program; saved as \ldots'' & Close the PDF in the viewer. The new one is next to it.\\[2pt]
@@ -280,7 +416,7 @@ Written from the program itself. Each has a control in the window, except \cmd{-
   \item AutoCAD, a graphics card and the mamba environments on Windows have not been tested.
   \item Perspective views are drawn without perspective, and clipping planes of views are ignored. Both are
     mentioned in the results.
-  \item Circles do not hide the lines behind them, as they would in AutoCAD.
+  \item Perspective and clipping planes occur in none of the 182 example drawings.
   \item R13 and newer drawings that only \cmd{ezdwg} can read give the model without the sheets, and are
     marked \cmd{partial}.
   \item Windows metafiles (\cmd{.emf}, \cmd{.wmf}) can be converted only on Windows.
@@ -292,5 +428,7 @@ Written from the program itself. Each has a control in the window, except \cmd{-
 \bibitem{ezdwg} ``ezdwg,'' \emph{Python Package Index}, version 0.24.0, Dec. 12, 2026. [Online]. Available: \url{https://pypi.org/project/ezdwg/}
 \bibitem{oda} Open Design Alliance, ``What are ODA Viewer and ODA File Converter?'' [Online]. Available: \url{https://www.opendesign.com/node/3218}
 \bibitem{dxf} Autodesk, Inc., ``DXF Reference: Arbitrary Axis Algorithm,'' \emph{AutoCAD Developer Documentation}. [Online]. Available: \url{https://help.autodesk.com/view/OARX/2025/ENU/}
+\bibitem{hide} Autodesk, Inc., ``HIDE (Command),'' \emph{AutoCAD LT 2018 Help}. [Online]. Available: \url{https://help.autodesk.com/cloudhelp/2018/ENU/AutoCAD-LT/files/GUID-7C44F850-51AC-498B-B7A5-DDD361F415CC.htm}
+\bibitem{solid} Autodesk, Inc., ``SOLID (Command),'' \emph{AutoCAD LT 2018 Help}. [Online]. Available: \url{https://help.autodesk.com/cloudhelp/2018/ENU/AutoCAD-LT/files/GUID-0998E0EE-7829-4AA4-9282-4FC703F9B1F4.htm}
 \end{thebibliography}
 \end{document}

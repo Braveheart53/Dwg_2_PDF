@@ -56,6 +56,7 @@ import tempfile
 
 from pathlib import Path                      # noqa: E402
 
+from where import ROOT, WORK, clean_up    # noqa: E402,F401  (first: sets the paths)
 import dwg2pdf as engine                      # noqa: E402
 
 
@@ -103,7 +104,7 @@ def test_script_text() -> None:
     console; using it meant this backend never once succeeded.  These checks
     exist so it cannot come back by accident.
     """
-    target = Path("/tmp/x.pdf")
+    target = WORK / "x.pdf"
     backend = engine.AcCoreConsoleBackend
     mono = backend._script_text(
         target, engine.PageSpec(paper="AUTO", monochrome=True))
@@ -399,7 +400,7 @@ def test_answer_forms() -> None:
     # decline rather than raise, so the candidate list stays usable in
     # this very test run.
     chk("the 8.3 short form is skipped off Windows",
-        backend._short_path(Path("/tmp/x y.pc3")) is None
+        backend._short_path(WORK / "x y.pc3") is None
         or os.name == "nt")
 
     path = r"C:\Users\w\AppData\Roaming\Autodesk\Plotters\DWG To PDF.pc3"
@@ -1296,8 +1297,10 @@ def test_no_syntax_warnings() -> None:
     import subprocess
     import sys
 
-    for module in ("dwg2pdf.py", "dwg2pdf_gui.py"):
-        path = Path(module)
+    for path in (ROOT / "dwg2pdf.py", ROOT / "dwg2pdf_gui.py",
+                 *sorted((ROOT / "support").glob("*.py")),
+                 *sorted((ROOT / "testing").glob("*.py"))):
+        module = str(path)
         if not path.is_file():
             # NOT a silent `continue`.  That is exactly how this test
             # reported PASS for dwg2pdf_gui.py in the 0.5.1 round while the
@@ -1316,7 +1319,7 @@ def test_no_syntax_warnings() -> None:
              module],
             capture_output=True, text=True,
         )
-        chk("%s compiles with no SyntaxWarning" % module,
+        chk("%s compiles with no SyntaxWarning" % path.name,
             proc.returncode == 0)
         if proc.returncode != 0:
             print("        " + proc.stderr.strip().splitlines()[-1][:120])
@@ -1327,6 +1330,8 @@ def test_no_syntax_warnings() -> None:
         # docstrings RAW, which makes the whole class impossible rather than
         # merely absent today.  Assert the prefix so a future edit cannot
         # quietly drop it.
+        if path.parent.name == "testing":
+            continue
         import tokenize
         with open(module, "rb") as fh:
             first = next(tok for tok in tokenize.tokenize(fh.readline)
@@ -1586,4 +1591,7 @@ def run_test() -> int:
 
 # %% Entry point
 if __name__ == "__main__":
-    sys.exit(run_test())
+    _code = run_test()
+    if not _code:
+        clean_up()
+    sys.exit(_code)

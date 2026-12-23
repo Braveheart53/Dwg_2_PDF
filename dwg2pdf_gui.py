@@ -18,6 +18,11 @@ Author Email: naval.antennas@gmail.com
 Work Phone: (304) 456-2216
 # %%% Revisions
 Semantic versioning: External Release.Internal Release.Working version
+# %%%% 0.4.0: Pop-up help; companion to engine 0.8.0.
+#           * F1, right-click or Help > What is this? explains any control.
+#           * Redo pages from older versions.
+#           * Help > User manual.
+# %%%% 0.3.1: Finds its modules in support/; companion to engine 0.7.0.
 # %%%% 0.3.0: Runs, queue, memory; companion to engine 0.6.0.
 #           * One line per file being converted, with progress and Skip.
 #           * Set aside tab: skipped and slow files, tried again at the end.
@@ -406,12 +411,13 @@ Qt = QtCore.Qt
 Signal = QtCore.Signal
 Slot = QtCore.Slot
 # ============================================================================
-# %%% IMPORTS - the conversion engine (same folder)
+# %%% IMPORTS - the conversion engine (this folder, then support/)
 # ============================================================================
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 import dwg2pdf as engine   # noqa: E402
+import dwg2pdf_help as helptext   # noqa: E402
 import dwg2pdf_runner as runner   # noqa: E402
 
 # ============================================================================
@@ -420,7 +426,7 @@ import dwg2pdf_runner as runner   # noqa: E402
 __author__ = "William W. Wallace"
 __email__ = "naval.antennas@gmail.com"
 __phone__ = "(304) 456-2216"
-__revision__ = "0.3.0"
+__revision__ = "0.4.0"
 
 #: Percent of logical cores used by the "Automatic (by CPU cores)" mode.
 DEFAULT_CORE_PERCENT = 75
@@ -751,6 +757,7 @@ class ConversionWorker(QtCore.QObject):
                 flat=opts["flat"],
                 timeout=opts["timeout"],
                 skip_existing=opts["skip_existing"],
+                keep_old=opts.get("keep_old", False),
                 recycle_after=opts.get("recycle_after", 0),
                 report_memory=opts.get("report_memory", False),
                 progress=on_progress,
@@ -1140,6 +1147,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._build_menu()
         self._build_ui()
+        self.helper = helptext.Helper(self)     # before the memory is loaded
+        self.statusBar().addPermanentWidget(QtWidgets.QLabel(
+            "F1 or right-click: what is this?"))
         self._attach_logging()
         self.refresh_backends()
         self.load_memory()
@@ -1179,6 +1189,12 @@ class MainWindow(QtWidgets.QMainWindow):
         act_log.triggered.connect(self.open_log_window)
 
         m_help = self.menuBar().addMenu("&Help")
+        act_what = m_help.addAction("&What is this?  (then click a control)")
+        act_what.setShortcut("Shift+F1")
+        act_what.triggered.connect(lambda _=False: self.helper.ask())
+        act_book = m_help.addAction("User &manual (PDF)")
+        act_book.triggered.connect(self._open_manual)
+        m_help.addSeparator()
         m_help.addAction("&About").triggered.connect(self._about)
 
     def _build_ui(self) -> None:
@@ -1325,8 +1341,18 @@ class MainWindow(QtWidgets.QMainWindow):
             "drawing is left alone."
         )
         self.skip_cb.stateChanged.connect(self._update_command)
+        self.redo_cb = QtWidgets.QCheckBox("Redo pages from older versions")
+        self.redo_cb.setChecked(True)
+        self.redo_cb.setToolTip(
+            "Goes with 'Skip already-converted'.  Every PDF names the version "
+            "of dwg2pdf that made it.\nPages made before the last fault in "
+            "drawing was mended are converted again.\nA PDF from "
+            "another program is not judged by this."
+        )
+        self.redo_cb.stateChanged.connect(self._update_command)
+        self.skip_cb.toggled.connect(self.redo_cb.setEnabled)
         for cb in (self.recursive_cb, self.dxf_cb, self.images_cb,
-                   self.skip_cb):
+                   self.skip_cb, self.redo_cb):
             hb.addWidget(cb)
         hb.addStretch(1)
         f.addRow("", hb)
@@ -2303,6 +2329,18 @@ class MainWindow(QtWidgets.QMainWindow):
         if fn:
             Path(fn).write_text(self.log_view.toPlainText(), encoding="utf-8")
 
+    def _open_manual(self) -> None:
+        """Open the manual that comes with the program."""
+        found = sorted((Path(__file__).resolve().parent
+                        / "Documentation").glob("*.pdf"))
+        if not found:
+            QtWidgets.QMessageBox.information(
+                self, "User manual",
+                "The folder 'Documentation' beside the program has no PDF.")
+            return
+        QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(str(found[-1])))
+
     def _about(self) -> None:
         QtWidgets.QMessageBox.about(
             self, "About dwg2pdf",
@@ -2904,6 +2942,8 @@ class MainWindow(QtWidgets.QMainWindow):
             parts.append("--flat")
         if self.skip_cb.isChecked():
             parts.append("--skip-existing")
+            if not self.redo_cb.isChecked():
+                parts.append("--keep-old")
         if not self.manifest_cb.isChecked():
             parts.append("--no-manifest")
         if self.merge_cb.isChecked():
@@ -3024,6 +3064,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "timeout": float(self.timeout_spin.value())
             * (runner.SECOND_TRY_FACTOR if only else 1.0),
             "skip_existing": self.skip_cb.isChecked() and not only,
+            "keep_old": not self.redo_cb.isChecked(),
             "workers": resolve_worker_count(
                 self.par_combo.currentData(),
                 self.core_pct_spin.value(),

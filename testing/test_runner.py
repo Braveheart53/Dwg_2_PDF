@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+from where import ROOT, WORK, clean_up    # noqa: E402,F401  (first: sets the paths)
 import dwg2pdf as engine
 import dwg2pdf_runner as runner
 
@@ -33,6 +34,8 @@ def page(path, text):
     import pymupdf
     d = pymupdf.open(); p = d.new_page(); p.insert_text((50, 50), text)
     d.save(path); d.close()
+
+main_put = getattr(sys.modules["__main__"], "_put_in_place", None)
 
 class First(e.Backend):
     name, rank, reads_dwg, parallel_safe = "first", 1, True, True
@@ -57,6 +60,17 @@ class First(e.Backend):
         if "work" in n: time.sleep(0.4)
         if "partial" in n:
             self.report = render.RenderReport(problems=["a view is missing"])
+        if n.startswith("many"):
+            # Five pages, each of which takes a while to move into place.
+            main, wait = sys.modules["__main__"], main_put
+            def slowly(made, target):
+                time.sleep(0.12)
+                return wait(made, target)
+            main._put_in_place = slowly
+            made = [out / ("%s__L%d.pdf" % (n, k)) for k in range(5)]
+            for path in made:
+                page(path, "many")
+            return made, 5
         out = out / (n + ("__Layout1" if "partial" in n else "") + ".pdf")
         page(out, "first"); return [out], 1
 
@@ -265,6 +279,39 @@ def test_control() -> None:
     chk("nothing exists for drawings that did not finish",
         len(list((root / "out").rglob("*.pdf"))) == len(rows))
 
+    # Stopped at any moment, a drawing has all of its pages or none.
+    halves, told = [], []
+    for delay in (0.0, 0.05, 0.15, 0.3, 0.45, 0.6):
+        control = runner.BatchControl()
+
+        def skip_soon(event, wait=delay, control=control):
+            if event["kind"] == "stage" and event["text"] == "drawing":
+                threading.Timer(wait, control.skip, [event["source"]]).start()
+        rows, _, root = batch(["many1", "many2"], engines=("first",),
+                              control=control, on_event=skip_soon,
+                              retry_set_aside=False)
+        for name, row in rows.items():
+            there = len(list((root / "out").rglob(name + "__*.pdf")))
+            halves.append(there)
+            told.append((row["status"] == "ok") == (there == 5))
+    chk("Skip leaves five pages or none (%s)" % halves,
+        set(halves) <= {0, 5} and all(told))
+    halves, told = [], []
+    for delay in (0.0, 0.1, 0.25, 0.4, 0.55):
+        control = runner.BatchControl()
+
+        def cancel_soon(event, wait=delay, control=control):
+            if event["kind"] == "stage" and event["text"] == "drawing":
+                threading.Timer(wait, control.cancel).start()
+        rows, _, root = batch(["many1", "many2", "many3"], engines=("first",),
+                              control=control, on_event=cancel_soon)
+        for name in ("many1", "many2", "many3"):
+            there = len(list((root / "out").rglob(name + "__*.pdf")))
+            halves.append(there)
+            told.append((name in rows) == (there == 5))
+    chk("and so does Cancel (%s)" % halves,
+        set(halves) <= {0, 5} and all(told))
+
     control = runner.BatchControl()
 
     def forget(event):
@@ -353,12 +400,52 @@ def test_locked() -> None:
         and target.read_bytes() == b"new")
 
 
+def test_ctrl_c() -> None:
+    """Ctrl+C on the command line: a manifest, whole pages, no traceback."""
+    import csv
+    import shutil
+    import signal
+    import subprocess
+
+    if os.name == "nt":
+        RESULTS["skip"] += 1
+        print("  SKIP  Ctrl+C (cannot be sent to one program on Windows)")
+        return
+    root = Path(tempfile.mkdtemp(prefix="d2p_ctrl_c_"))
+    (root / "in").mkdir()
+    for k in range(30):
+        shutil.copy(ROOT / "testing" / "dwg_samples" / "v.dwg",
+                    root / "in" / ("sheet%02d.dwg" % k))
+    env = {k: v for k, v in os.environ.items() if k != "DWG2PDF_PLUGIN"}
+    run = subprocess.Popen(
+        [sys.executable, str(ROOT / "dwg2pdf.py"), str(root / "in"), "--out",
+         str(root / "out"), "--workers", "2"], stderr=subprocess.PIPE,
+        text=True, env=env)
+    said = []
+    for line in run.stderr:
+        said.append(line)
+        if "[3/30]" in line:
+            run.send_signal(signal.SIGINT)
+    code, said = run.wait(timeout=60), "".join(said)
+    pdfs = list((root / "out").glob("*.pdf"))
+    listed = root / "out" / "manifest.csv"
+    with open(listed, encoding="utf-8") if listed.is_file() else open(
+            os.devnull) as handle:
+        rows = list(csv.DictReader(handle))
+    chk("Ctrl+C stops the run early (%d of 30, code %s)" % (len(rows), code),
+        code == 130 and 3 <= len(rows) < 30)
+    chk("the manifest names exactly the PDFs that are there",
+        len(rows) == len(pdfs) and all(r["status"] == "ok" for r in rows))
+    chk("without a traceback, and with advice how to go on",
+        "Traceback" not in said and "--skip-existing goes on" in said)
+
+
 def main() -> int:
     """Run every check."""
     folder = setup()
     for test in (test_passes, test_fallback, test_crash,
                  lambda: test_time_limit(folder), lambda: test_skip(folder),
-                 test_control, test_messages, test_locked):
+                 test_control, test_messages, test_locked, test_ctrl_c):
         try:
             test()
         except Exception as exc:                # noqa: BLE001
@@ -370,4 +457,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _code = main()
+    if not _code:
+        clean_up()
+    sys.exit(_code)

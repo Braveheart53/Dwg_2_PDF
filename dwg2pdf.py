@@ -39,6 +39,72 @@ Revision history
 ----------------
 Semantic versioning, newest first: External.Internal.Working.
 
+0.8.1
+    * **Parts lists are no longer empty.**  ezdxf leaves out lettering that
+      does not lie flat, and takes a direction of (2e-17, 2e-17, 1) for
+      tilted.  On 20 of 182 example drawings that removed the parts list, in
+      every version so far.  All 34,476 strings of the examples have been
+      compared with the PDFs: 1,060 were missing, now none is.
+    * Lettering seen at an angle is drawn, too.
+    * **Nothing is left out silently.**  3-D solids and other objects that
+      cannot be drawn, embedded tables, linked pictures and external drawings
+      that are not there make a page ``partial``, with the reason.
+    * Ctrl+C ends a run in good order: pages being moved are finished, the
+      manifest is written, and ``--skip-existing`` goes on from there.  Until
+      now it ended with a traceback and without a manifest.
+    * An incomplete page carries a remark in the PDF, so a later run that
+      skips it still says that it is incomplete.
+    * ``testing/check_output.py`` no longer lists every page that was already
+      there as worth a look.
+
+0.8.0
+    Tested on 182 example drawings, at least one from every kind of folder.
+
+    * **Flat outlines of R11/R12 drawings are at their height again.**
+      LibreDWG drops the height and writes zero, so plates and leader dots
+      stood in the wrong place in views from the side: 28 of 182 drawings.
+      The height is now read from the DWG itself.
+    * **Thickness is drawn.**  A plate drawn as an outline with a thickness
+      was a single line when seen from the side.
+    * Circles, solids and the sides of thick objects hide what is behind them
+      in views with hidden lines removed, as AutoCAD's HIDE does.
+    * A layer frozen in one view is left out there inside blocks as well.
+    * Page size: ANSI F, borders down to 86 % of the sheet, sheets drawn too
+      large, and the size letter and scale in the title block.
+    * Every PDF names the release that made it.  ``--skip-existing`` makes
+      pages from faulty releases again; ``--keep-old`` leaves them.
+    * Cancel or Skip at the moment pages are moved into place could leave a
+      drawing with some of its layouts only, which a later run took as done.
+
+0.7.1
+    Tested on 50 more example drawings, picked at random.
+
+    * **A block on a frozen layer is hidden with all it contains, as in
+      AutoCAD.**  0.6.0 and 0.7.0 drew its content when that lay on a visible
+      layer: extra lines on 38 of 155 example sheets, and a wrong page size on
+      two of them.
+    * Layers marked as not plotting, and ``Defpoints``, are left out.
+    * A drawing that reaches past the extents AutoCAD stored gets a note.
+    * New: ``testing/check_output.py`` checks a folder of finished PDFs and
+      lists the ones worth a look.
+
+0.7.0
+    Tested on 74 scans (TIFF, 1 bit, 400 dpi, up to 43 x 28 inch): all
+    convert, one of them 78 % complete because its file was cut off.
+
+    * A TIFF whose writing was interrupted is read again from what is there.
+    * With ``pyvips`` installed, 0.6.0 turned a damaged image into a blank page
+      and called it ``ok``, and reduced scans above 400 dpi to 400.  Fixed.
+    * A page on which nothing can be seen is reported.
+    * PDFs made from images have a bookmark, like all others.
+    * Black and white scans convert 2.3 times faster, pixel for pixel the same.
+    * OCR reads lettering that runs up or down the side, whole lines across
+      tile borders and close-set rows; it uses several cores inside one page.
+      Scans that lie on their side open upright.
+    * The time shown for a file includes the text reading.
+    * Folders: ``support``, ``testing``, ``env``; only the two programs are at
+      the top.
+
 0.6.0
     Tested on 105 example drawings: 105 convert without AutoCAD (0.5.2: 73).
 
@@ -1000,6 +1066,7 @@ from __future__ import annotations
 # --- Standard library -------------------------------------------------------
 import argparse
 import atexit
+import contextlib
 import csv
 import collections
 import dataclasses
@@ -1012,9 +1079,12 @@ import platform
 import fnmatch
 import re
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -1028,7 +1098,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 __author__ = "William W. Wallace"
 __email__ = "naval.antennas@gmail.com"
 __phone__ = "(304) 456-2216"
-__revision__ = "0.6.0"
+__revision__ = "0.8.1"
 __all__ = [
     "PageSpec",
     "ConversionResult",
@@ -1107,6 +1177,7 @@ PAPER_SIZES_MM: dict[str, tuple[float, float]] = {
     "ANSI_C": (431.8, 558.8),
     "ANSI_D": (558.8, 863.6),
     "ANSI_E": (863.6, 1117.6),
+    "ANSI_F": (711.2, 1016.0),
     "ARCH_A": (228.6, 304.8),
     "ARCH_B": (304.8, 457.2),
     "ARCH_C": (457.2, 609.6),
@@ -1186,6 +1257,13 @@ _DEFAULT_TOOL_PATHS: dict[str, tuple[str, ...]] = {
 
 #: Directory containing this module, used to resolve bundled binaries.
 _MODULE_DIR = Path(__file__).resolve().parent
+
+#: The modules that are not started by hand live in ``support``.  First in the
+#: list, so that a file of an older version left at the top is not picked up.
+_SUPPORT_DIR = str(_MODULE_DIR / "support")
+if _SUPPORT_DIR in sys.path:
+    sys.path.remove(_SUPPORT_DIR)
+sys.path.insert(0, _SUPPORT_DIR)
 
 #: Tools whose bundled copy should be preferred over anything on PATH.
 #: See the note in :func:`_find_tool`.
@@ -1637,6 +1715,7 @@ NOISE_FILTER = _ThirdPartyNoiseFilter()
 #: names, not parents: see the "Attachment matters" note above.
 _NOISY_LOGGERS = (
     "ezdxf",
+    "pyvips",
     "fontTools",
     "fontTools.ttLib.tables._n_a_m_e",
     "fontTools.ttLib.tables._c_m_a_p",
@@ -1949,6 +2028,8 @@ class Backend:
         self.report: Any = None
         #: View settings recovered from the DWG; see dwg2pdf_render.
         self.saved_views: Sequence[Any] = ()
+        #: Heights of outlines, from the same place.
+        self.saved_elevations: dict[Optional[int], float] = {}
 
     @staticmethod
     def tell(stage: str, fraction: float) -> None:
@@ -2333,6 +2414,14 @@ class ImageBackend(Backend):
             cls._vips_module = None
         return cls._vips_module
 
+    @staticmethod
+    def _vips_bits(image: Any) -> int:
+        """Bits per sample in the file; libvips itself always works in 8."""
+        try:
+            return int(image.get("bits-per-sample"))
+        except Exception:  # noqa: BLE001 - the field is optional
+            return 8
+
     @classmethod
     def _frames_vips(cls, source: Path, spec: PageSpec,
                      lossless: bool) -> list[tuple[bytes, float, float, int, int]]:
@@ -2343,11 +2432,15 @@ class ImageBackend(Backend):
         memory.  ``access="sequential"`` is what buys that, and it is also
         why a fresh handle is opened per page: a sequential image may be
         walked once only, and reusing one raises *"out of order read"*.
+
+        ``fail_on="error"``: without it libvips hands back a white page for a
+        damaged file and says nothing.  0.6.0 did that.
         """
         pyvips = cls._vips()
         pages: list[tuple[bytes, float, float, int, int]] = []
 
-        probe = pyvips.Image.new_from_file(str(source), access="sequential")
+        probe = pyvips.Image.new_from_file(
+            str(source), access="sequential", fail_on="error")
         try:
             n_pages = int(probe.get("n-pages"))
         except Exception:  # noqa: BLE001 - single-page formats have no tag
@@ -2361,13 +2454,13 @@ class ImageBackend(Backend):
         for index in range(max(1, n_pages)):
             if n_pages > 1:
                 image = pyvips.Image.new_from_file(
-                    str(source), access="sequential", n=-1)
+                    str(source), access="sequential", n=-1, fail_on="error")
                 page_height = int(image.get("page-height"))
                 image = image.crop(0, page_height * index,
                                    image.width, page_height)
             else:
                 image = pyvips.Image.new_from_file(
-                    str(source), access="sequential")
+                    str(source), access="sequential", fail_on="error")
 
             w_mm, h_mm, assumed = cls._page_mm(
                 (image.width, image.height),
@@ -2378,10 +2471,15 @@ class ImageBackend(Backend):
                 _LOG.info("%s: no DPI metadata, assuming %g dpi",
                           source.name, cls.ASSUMED_DPI)
 
-            cap = cls.MAX_OUTPUT_DPI or cls.METAFILE_DPI
-            target_w = max(1, int(w_mm / 25.4 * cap))
-            if image.width > target_w:
-                image = image.resize(target_w / image.width)
+            # 0.7.0: no cap means no cap.  0.6.0 fell back to the metafile
+            # resolution here, so a 600 dpi scan lost pixels when libvips was
+            # installed and kept them when it was not.
+            line_art = cls._vips_bits(image) == 1 and image.bands == 1
+            if cls.MAX_OUTPUT_DPI > 0:
+                target_w = max(1, int(w_mm / 25.4 * cls.MAX_OUTPUT_DPI))
+                if image.width > target_w:
+                    image = image.resize(target_w / image.width)
+                    line_art = False
 
             if image.hasalpha():
                 # Onto white: a PDF page has no alpha, and flattening onto
@@ -2398,7 +2496,9 @@ class ImageBackend(Backend):
             # the high-frequency content DCT handles worst.
             photographic = (image.bands >= 3
                             and (image.width * image.height) >= cls.PHOTO_PIXELS)
-            if lossless or not photographic:
+            if line_art:
+                data = image.write_to_buffer(".png", bitdepth=1, compression=1)
+            elif lossless or not photographic:
                 data = image.write_to_buffer(".png")
             else:
                 data = image.write_to_buffer(".jpg", Q=cls.JPEG_QUALITY)
@@ -2413,12 +2513,14 @@ class ImageBackend(Backend):
         return pages
 
     @classmethod
-    def _frames_pillow(cls, source: Path, spec: PageSpec,
-                       lossless: bool) -> list[tuple[bytes, float, float, int, int]]:
+    def _frames_pillow(cls, source: Path, spec: PageSpec, lossless: bool,
+                       image: Any = None
+                       ) -> list[tuple[bytes, float, float, int, int]]:
         """Decode, downsample and encode every frame with Pillow.
 
         The fallback path, used when pyvips is unavailable and always for
-        Windows metafiles, which libvips does not render.
+        Windows metafiles, which libvips does not render.  *image* is given
+        when the file had to be repaired first, see :meth:`_rescue`.
         """
         try:
             from PIL import Image, ImageSequence
@@ -2445,7 +2547,7 @@ class ImageBackend(Backend):
 
         suffix = source.suffix.lower()
         try:
-            image = Image.open(source)
+            image = image or Image.open(source)
         except Exception as exc:  # noqa: BLE001
             if suffix in _GDI_ONLY_SUFFIXES and platform.system() != "Windows":
                 # Say why, rather than "cannot identify image file": the file
@@ -2479,6 +2581,16 @@ class ImageBackend(Backend):
                 # merely be slower, it would exhaust memory on exactly the
                 # archival scans this feature exists for.
                 frame, resampled = cls._downsample(frame, w_mm, h_mm)
+
+                if frame.mode == "1":
+                    # A black and white scan stays one bit per pixel, start
+                    # to end.  Until 0.7.0 it went through greyscale and the
+                    # slowest PNG setting; the PDF was the same and took
+                    # three times as long.
+                    pages.append((
+                        cls._encode_frame(frame, source, False, lossless),
+                        w_mm, h_mm, frame.size[0], frame.size[1]))
+                    continue
 
                 # Flatten transparency onto white.  A PDF page has no alpha,
                 # and an unflattened RGBA frame turns transparent pixels
@@ -2542,6 +2654,7 @@ class ImageBackend(Backend):
         target = out_dir / f"{source.stem}.pdf"
         out_dir.mkdir(parents=True, exist_ok=True)
         suffix = source.suffix.lower()
+        self.report = None
 
         # libvips where it exists, Pillow otherwise.  Metafiles always go to
         # Pillow: rendering .emf/.wmf needs the Windows GDI, which is what
@@ -2560,7 +2673,20 @@ class ImageBackend(Backend):
                           source.name, exc)
                 pages = []
         if not pages:
-            pages = self._frames_pillow(source, spec, self.lossless_images)
+            try:
+                pages = self._frames_pillow(source, spec, self.lossless_images)
+            except Exception as exc:  # noqa: BLE001
+                rescued = self._rescue(source)
+                if rescued is None:
+                    raise
+                picture, problem = rescued
+                _LOG.info("%s: %s (%s)", source.name, problem, exc)
+                pages = self._frames_pillow(source, spec, self.lossless_images,
+                                            image=picture)
+                import dwg2pdf_render as render
+
+                self.report = render.RenderReport()
+                self.report.problem(problem)
 
         if not pages:
             raise RuntimeError("image contained no frames")
@@ -2568,8 +2694,139 @@ class ImageBackend(Backend):
             _LOG.info("%s: %d frames -> %d PDF page(s)",
                       source.name, len(pages), len(pages))
 
-        self._write_pdf(pages, target, spec)
+        blank = self._write_pdf(pages, target, spec)
+        if blank:
+            import dwg2pdf_render as render
+
+            self.report = self.report or render.RenderReport()
+            told = "nothing visible on page %s" % ", ".join(map(str, blank))
+            # The back of a sheet may well be empty; a file of which nothing
+            # at all is visible is not a drawing.
+            if len(blank) == len(pages):
+                self.report.problem(told)
+            else:
+                self.report.note(told)
         return [target], len(pages)
+
+    #: Largest damaged file that is searched bit by bit.
+    RESCUE_BYTES = 32_000_000
+
+    @classmethod
+    def _rescue(cls, source: Path) -> Optional[tuple[Any, str]]:
+        """What can still be read of an image file that does not load.
+
+        Returns
+        -------
+        tuple or None
+            The picture and a sentence that says what is missing.
+        """
+        from PIL import Image, ImageFile
+
+        with contextlib.suppress(Exception):
+            found = cls._rescue_fax_tiff(source)
+            if found is not None:
+                return found
+        # A file that simply ends too early: Pillow fills up the rest.
+        before = ImageFile.LOAD_TRUNCATED_IMAGES
+        try:
+            ImageFile.LOAD_TRUNCATED_IMAGES = True
+            picture = Image.open(source)
+            picture.load()
+            if picture.convert("L").getextrema()[0] == \
+                    picture.convert("L").getextrema()[1]:
+                return None                         # nothing on it
+            return picture, "the image file is damaged; part of it is missing"
+        except Exception:  # noqa: BLE001
+            return None
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = before
+
+    @classmethod
+    def _rescue_fax_tiff(cls, source: Path) -> Optional[tuple[Any, str]]:
+        """The picture in a Group 4 TIFF whose writing was interrupted.
+
+        A scanner writes a header, then the picture in blocks of rows, and
+        last the list that says where each block starts.  When it was stopped
+        before that, the list is empty and every viewer calls the file
+        corrupt.  The blocks are there all the same.  Each ends with a mark
+        that cannot occur inside one (ITU-T T.6: two end-of-line codes), so
+        the blocks can be found again.  Found on drawing 121003 sheet 3,
+        where 78 % of the sheet came back.
+        """
+        from PIL import Image
+
+        if source.stat().st_size > cls.RESCUE_BYTES:
+            return None
+        raw = source.read_bytes()
+        order = {b"II*\0": "<", b"MM\0*": ">"}.get(raw[:4])
+        if order is None:
+            return None
+        start = struct.unpack(order + "I", raw[4:8])[0]
+        count = struct.unpack(order + "H", raw[start:start + 2])[0]
+        sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8}
+        tags: dict[int, int] = {}
+        counts: dict[int, int] = {}
+        end = start + 6 + 12 * count
+        for number in range(count):
+            at = start + 2 + 12 * number
+            tag, kind, many = struct.unpack(order + "HHI", raw[at:at + 8])
+            one = struct.unpack(order + ("H" if kind == 3 else "I"),
+                                raw[at + 8:at + (10 if kind == 3 else 12)])[0]
+            tags[tag], counts[tag] = one, many
+            if sizes.get(kind, 1) * many > 4:
+                end = max(end, one + sizes.get(kind, 1) * many)
+        wide, high = tags.get(256, 0), tags.get(257, 0)
+        block = min(tags.get(278, high) or high, high)
+        if tags.get(259) != 4 or tags.get(277, 1) != 1 or not wide or not high:
+            return None
+        if counts.get(273) and tags.get(273):
+            return None                 # the list is there; damage of other kind
+        data = raw[end if start < 1024 else 8:len(raw) if start < 1024 else start]
+        if tags.get(266, 1) == 2:
+            data = data.translate(bytes(int("{:08b}".format(i)[::-1], 2)
+                                        for i in range(256)))
+        bits = bin(int.from_bytes(b"\1" + data, "big"))[3:]
+        mark, ends, at = "000000000001" * 2, [], 0
+        while (at := bits.find(mark, at)) >= 0:
+            at += len(mark)
+            ends.append((at + 7) // 8)
+        del bits
+        complete = len(ends)
+        if not ends or ends[-1] < len(data):
+            ends.append(len(data))
+        picture = Image.new("1", (wide, high), 1)
+        begin = row = good = 0
+        for number, stop in enumerate(ends):
+            rows = min(block, high - row)
+            if rows <= 0:
+                break
+            piece = data[begin:stop]
+            body = piece + b"\0" * (len(piece) & 1)
+            entries = ((256, 4, 1, wide), (257, 4, 1, rows), (258, 3, 1, 1),
+                       (259, 3, 1, 4), (262, 3, 1, tags.get(262, 0)),
+                       (273, 4, 1, 8), (278, 4, 1, rows), (279, 4, 1, len(piece)))
+            small = (b"II*\0" + struct.pack("<I", 8 + len(body)) + body
+                     + struct.pack("<H", len(entries))
+                     + b"".join(struct.pack("<HHII", *e) for e in entries)
+                     + b"\0\0\0\0")
+            with contextlib.suppress(Exception):
+                part = Image.open(io.BytesIO(small))
+                part.load()
+                picture.paste(part, (0, row))
+                good += rows if number < complete else 0
+            begin, row = stop, row + rows
+        if not good:
+            return None
+        if tags.get(282) and tags.get(283):
+            across, down = (struct.unpack(order + "II", raw[at:at + 8])
+                            for at in (tags[282], tags[283]))
+            if across[1] and down[1]:
+                unit = 2.54 if tags.get(296, 2) == 3 else 1.0
+                picture.info["dpi"] = (across[0] / across[1] * unit,
+                                       down[0] / down[1] * unit)
+        return picture, (
+            "the scan file was cut off while it was written: %d of %d rows "
+            "(%.0f %%) recovered" % (good, high, 100.0 * good / high))
 
     #: A frame at or above this many pixels is treated as photographic and
     #: encoded as JPEG rather than PNG.  Below it, the file is small enough
@@ -2623,6 +2880,11 @@ class ImageBackend(Backend):
                 pass                                # fall through and re-encode
 
         buffer = io.BytesIO()
+        if image.mode == "1":
+            # Quick and loose here: MuPDF stores one-bit pictures with fax
+            # compression in the PDF, whatever they arrive as.
+            image.save(buffer, format="PNG", compress_level=1)
+            return buffer.getvalue()
         pixels = image.size[0] * image.size[1]
         photographic = image.mode not in ("1", "L", "LA", "P")
         if not lossless and photographic and pixels >= cls.PHOTO_PIXELS:
@@ -2633,8 +2895,10 @@ class ImageBackend(Backend):
         return buffer.getvalue()
 
     def _write_pdf(self, pages: Sequence[Any], target: Path,
-                   spec: PageSpec) -> None:
+                   spec: PageSpec) -> list[int]:
         """Lay the frames out on pages and write the PDF.
+
+        Returns the numbers of the pages on which nothing can be seen.
 
         PyMuPDF is used rather than Pillow's own ``save(save_all=True)``
         because Pillow gives no control over page size independently of the
@@ -2655,6 +2919,7 @@ class ImageBackend(Backend):
         mm_to_pt = 72.0 / 25.4
         margin_pt = max(0.0, spec.margin_mm) * mm_to_pt
         doc = pymupdf.open()
+        blank: list[int] = []
         try:
             for data, w_mm, h_mm, px_w, px_h in pages:
                 page_w = max(w_mm * mm_to_pt, 1.0)
@@ -2680,6 +2945,16 @@ class ImageBackend(Backend):
                 )
 
                 page.insert_image(placed, stream=data)
+            for number, page in enumerate(doc):
+                small = page.get_pixmap(dpi=18, colorspace=pymupdf.csGRAY,
+                                        alpha=False)
+                if small.is_unicolor:
+                    blank.append(number + 1)
+            # Named like the file, as for a drawing.
+            name = target.stem
+            doc.set_toc([[1, name, 1]] + (
+                [[2, "%s - page %d" % (name, n + 1), n + 1]
+                 for n in range(len(pages))] if len(pages) > 1 else []))
             target.parent.mkdir(parents=True, exist_ok=True)
             # deflate=True IS NOT OPTIONAL.  PyMuPDF's default save writes
             # object streams UNCOMPRESSED, so an image PDF comes out at
@@ -2692,6 +2967,7 @@ class ImageBackend(Backend):
         finally:
             doc.close()
             gc.collect()
+        return blank
 
 
 # %% 6. ezdxf -- pure Python, DXF only
@@ -3256,6 +3532,11 @@ class EzdxfBackend(Backend):
             restored = render.restore_views(doc, self.saved_views)
             if restored:
                 _LOG.debug("%s: restored %d view(s)", source.name, restored)
+            moved = render.restore_elevations(
+                doc, self.saved_elevations, report)
+            if moved:
+                _LOG.debug("%s: put %d outline(s) back at their height",
+                           source.name, moved)
             render.check_document(doc, report)
 
             mm_per_unit, unit_why = self._mm_per_unit(doc, spec)
@@ -3349,13 +3630,13 @@ class EzdxfBackend(Backend):
 
         backend, texts = render.draw_layout(
             doc, layout_obj, cfg, report,
-            want_text=spec.ocr != "off", hidden_lines=spec.hidden_lines,
+            want_text=True, hidden_lines=spec.hidden_lines,
             tell=tell)
         box = backend.player().bbox()
         if not box.has_data:
             raise ValueError("empty bounding box")
         page, settings, how = self._choose_page(
-            doc, spec, box, dxf_layout, mm_per_unit, name != "Model")
+            doc, spec, box, dxf_layout, mm_per_unit, name != "Model", texts)
         render_box = box
         # Leave strays out only when the whole drawing is not a sheet as it
         # stands: a recognised border has no strays.
@@ -3365,10 +3646,15 @@ class EzdxfBackend(Backend):
                 render_box = smaller
                 page, settings, how = self._choose_page(
                     doc, spec, smaller, dxf_layout, mm_per_unit,
-                    name != "Model")
+                    name != "Model", texts)
                 report.note("%s: %s" % (name, note))
+        if spec.ocr == "off":
+            texts = []                  # only needed for the page size
         report.page_sizes.append(how)
         _LOG.debug("%s: page %s", title, how)
+        said = render.beyond_stored_extents(doc, layout_obj, box)
+        if said:
+            report.note("%s: %s" % (name, said))
         report.text_items += len(texts)
         data = render.finish_page(
             backend, texts, page, settings, render_box,
@@ -3379,7 +3665,7 @@ class EzdxfBackend(Backend):
 
     @classmethod
     def _choose_page(cls, doc, spec, box, dxf_layout, mm_per_unit,
-                     is_sheet: bool):
+                     is_sheet: bool, texts: Sequence[Any] = ()):
         """Decide the page: named size, detected sheet, or fitted.
 
         Returns
@@ -3411,8 +3697,18 @@ class EzdxfBackend(Backend):
                 scales += render.SCALE_LADDER
             sheets = {k: v for k, v in PAPER_SIZES_MM.items()
                       if v[0] > 0 and k not in ("LETTER", "TABLOID")}
-            found = render.match_sheet(width, height, sheets, units[:1],
-                                       scales)
+            # First the sheet the title block names, if the border fits it at
+            # a scale the drawing itself mentions.
+            found = None
+            letters, stated = render.sheet_hints(texts)
+            for letter in letters:
+                named = {k: v for k, v in sheets.items()
+                         if k in ("ANSI_" + letter, "ARCH_" + letter)}
+                found = found or render.match_sheet(
+                    width, height, named, units[:1],
+                    [1, *stated, *scales[1:2]], grown=is_sheet)
+            found = found or render.match_sheet(
+                width, height, sheets, units[:1], scales, grown=is_sheet)
             if not found and len(units) > 1:
                 # A guessed unit proves nothing by itself, so it must meet a
                 # sheet of its own system: millimetres an A size, inches an
@@ -3503,6 +3799,8 @@ class _DwgViaDxfBackend(Backend):
 
         self.tell("decoding", 0.02)
         renderer.saved_views = render.r12_saved_views(source)
+        if isinstance(self, LibreDwgEzdxfBackend):      # ezdwg keeps them
+            renderer.saved_elevations = render.r12_elevations(source)
 
         with tempfile.TemporaryDirectory(prefix="dwg2pdf_") as tmp:
             work = Path(tmp)
@@ -6736,6 +7034,7 @@ def _convert_task(
     timeout: float,
     skip_existing: bool,
     settings: Optional[dict[str, dict[str, Any]]] = None,
+    keep_old: bool = False,
 ) -> dict[str, Any]:
     """Convert one file, trying each backend in turn until one succeeds.
 
@@ -6775,6 +7074,8 @@ def _convert_task(
         :func:`backend_settings` snapshot.  Required for anything set from
         the command line to reach a *worker*: the pool re-imports this
         module and would otherwise use the class defaults.
+    keep_old : bool
+        With *skip_existing*: leave PDFs from older releases alone as well.
 
     Returns
     -------
@@ -6788,13 +7089,14 @@ def _convert_task(
     out_dir = Path(out_dir_str)
     spec = PageSpec(**spec_dict)
 
-    if skip_existing and _already_done(source, out_dir):
+    if skip_existing and resume_state(source, out_dir, keep_old) == "":
         return ConversionResult(
             source=source,
             outputs=existing_outputs(source, out_dir),
             backend=backend_names[0] if backend_names else "",
             status="skipped",
             message="output already present and newer than the drawing",
+            problems=known_problems(existing_outputs(source, out_dir)),
         ).as_row()
 
     # An image never enters the fallback chain.  No CAD engine can open a
@@ -6809,8 +7111,8 @@ def _convert_task(
                 message=("this is an image file and converting images needs "
                          "Pillow: pip install pillow"),
             ).as_row()
-        return _add_text(ImageBackend(timeout=timeout).convert(
-            source, out_dir, spec), spec).as_row()
+        return _sign(_add_text(ImageBackend(timeout=timeout).convert(
+            source, out_dir, spec), spec)).as_row()
 
     attempts: list[str] = []
     last: Optional[ConversionResult] = None
@@ -6861,7 +7163,7 @@ def _convert_task(
                     f"{result.message} [fell back to {name} after: "
                     f"{'; '.join(attempts)}]"
                 )
-            return _add_text(result, spec).as_row()
+            return _sign(_add_text(result, spec)).as_row()
 
         attempts.append(f"{name}: {result.message}")
         last = result
@@ -6876,7 +7178,7 @@ def _convert_task(
             path.write_bytes(data)
         result.message = "%s [incomplete; tried: %s]" % (
             result.message, " | ".join(attempts))
-        return _add_text(result, spec).as_row()
+        return _sign(_add_text(result, spec)).as_row()
 
     if last is None:
         return ConversionResult(
@@ -6895,6 +7197,7 @@ def _add_text(result: ConversionResult, spec: PageSpec) -> ConversionResult:
         return result
     import dwg2pdf_ocr as ocr
 
+    began = time.perf_counter()
     said = [result.text] if result.text else []
     if spec.ocr == "auto" and result.text:
         # Drawn here, so every string of the drawing is already on the page.
@@ -6903,11 +7206,15 @@ def _add_text(result: ConversionResult, spec: PageSpec) -> ConversionResult:
         told = ocr.add_ocr(
             path, spec.ocr, engine=spec.ocr_engine, lang=spec.ocr_lang,
             gpu=spec.gpu,
+            # A scan may lie on its side in the file.  A drawing cannot.
+            turn=(result.backend == ImageBackend.name
+                  and spec.orientation == "auto" and not spec.landscape),
             tell=lambda f, n=number: Backend.tell(
                 "reading text", 0.90 + 0.09 * (n + f) / len(result.outputs)))
         if told and told not in said:
             said.append(told)
     result.text = "; ".join(said)
+    result.seconds += time.perf_counter() - began
     return result
 
 
@@ -6972,31 +7279,142 @@ def existing_outputs(source: Path, out_dir: Path) -> list[Path]:
         and (p.stem == stem or p.stem.startswith(stem + "__")))
 
 
-def _already_done(source: Path, out_dir: Path) -> bool:
-    """True if this drawing already has a usable, up-to-date PDF.
+#: The release that last changed what pages show, for drawings and for images.
+#: PDFs from before are converted again by ``--skip-existing``.  To be raised
+#: only when pages come out differently, not with every release.
+PAGES_CHANGED = {"drawing": (0, 8, 1), "image": (0, 7, 0)}
 
-    Resume has to cope with two things a naive ``exists()`` gets wrong.  A
+_MADE_BY = re.compile(r"\bdwg2pdf (\d+)\.(\d+)\.(\d+)")
+
+
+def outdated(pdf: Path, source: Path) -> Optional[str]:
+    """Why *pdf* should be made again although it is newer than the drawing.
+
+    Since 0.8.0 every PDF names the release that made it (document property
+    "Creator").  Older ones are known by what they lack: drawings carry the
+    marks of ezdxf and PyMuPDF only, and images had no bookmark before 0.7.0.
+    A PDF from anywhere else, one plotted by hand for instance, is not
+    judged and stays.
+
+    Returns
+    -------
+    str or None
+        The reason, an empty string if the PDF is good, or ``None`` if it was
+        not made here.
+    """
+    import pymupdf
+
+    kind = "image" if ImageBackend.handles(source) else "drawing"
+    since = PAGES_CHANGED[kind]
+    try:
+        with pymupdf.open(str(pdf)) as doc:
+            if not doc.page_count:
+                return "the PDF has no page"
+            about = doc.metadata or {}
+            marked = bool(doc.get_toc(simple=True))
+    except Exception:                           # noqa: BLE001 - damaged file
+        return "the PDF cannot be opened"
+    creator, producer = (about.get(k) or "" for k in ("creator", "producer"))
+    found = _MADE_BY.search(creator)
+    if found:
+        version = tuple(int(x) for x in found.groups())
+        return "" if version >= since else "made by " + found.group(0)
+    if kind == "drawing":
+        old = creator.startswith("ezdxf") and producer.startswith("PyMuPDF")
+    elif creator or producer:
+        old = False
+    elif marked:                                # an image, by 0.7.0 or later
+        return ""
+    else:
+        old = True
+    return "made by dwg2pdf before %d.%d.%d" % since if old else None
+
+
+def resume_state(source: Path, out_dir: Path,
+                 keep_old: bool = False) -> Optional[str]:
+    """Whether *source* still has to be converted.
+
+    Resume has to cope with things a naive ``exists()`` gets wrong.  A
     multi-layout drawing writes ``name__layout.pdf`` rather than ``name.pdf``,
-    so the plain path being absent does not mean the work was not done; and a
+    so the plain path being absent does not mean the work was not done.  A
     PDF older than the drawing it came from is stale, which matters when an
-    archive is still being revised.  Both are handled here, and a
-    suspiciously small file (under 1 KiB) is treated as not done, because that
-    is what a half-written PDF from an interrupted run looks like.
+    archive is still being revised.  A suspiciously small file (under 1 KiB)
+    is what a half-written PDF from an interrupted run looks like.  And a PDF
+    from a release that drew something wrongly should not stay, unless
+    *keep_old* asks for that.
+
+    Returns
+    -------
+    str or None
+        ``""`` when done, ``None`` when there is no usable PDF, otherwise why
+        the PDF that is there has to be made again.
     """
     if not out_dir.is_dir():
-        return False
+        return None
     try:
         source_mtime = source.stat().st_mtime
     except OSError:
-        return False
+        return None
+    found = []
     for candidate in existing_outputs(source, out_dir):
         try:
             stat = candidate.stat()
         except OSError:
             continue
         if stat.st_size > 1024 and stat.st_mtime >= source_mtime:
-            return True
-    return False
+            found.append("" if keep_old else outdated(candidate, source))
+    # One good page settles it.  What an older release wrote under another
+    # name, for a layout that is no longer chosen, stays in the folder and
+    # must not cause the drawing to be converted on every run.
+    if not found or "" in found:
+        return "" if found else None
+    return next((reason for reason in found if reason), "")
+
+
+#: Starts the remark that an incomplete page carries (property "Keywords").
+_INCOMPLETE = "incomplete: "
+
+
+def known_problems(pdfs: Sequence[Path]) -> list[str]:
+    """What earlier runs noted as missing from these PDFs."""
+    import pymupdf
+
+    found: list[str] = []
+    for pdf in pdfs:
+        try:
+            with pymupdf.open(str(pdf)) as doc:
+                said = (doc.metadata or {}).get("keywords") or ""
+        except Exception:                       # noqa: BLE001
+            continue
+        if said.startswith(_INCOMPLETE):
+            found += [p for p in said[len(_INCOMPLETE):].split("; ")
+                      if p not in found]
+    return found
+
+
+def _sign(result: ConversionResult) -> ConversionResult:
+    """Write into every finished PDF which release made it, and what is missing."""
+    import pymupdf
+
+    for path in result.outputs:
+        try:
+            with pymupdf.open(str(path)) as doc:
+                about = dict(doc.metadata or {})
+                about["creator"] = "dwg2pdf %s (%s)" % (
+                    __revision__, result.backend)
+                about["title"] = about.get("title") or path.stem
+                if result.status == "partial":
+                    about["keywords"] = _INCOMPLETE + "; ".join(
+                        result.problems)
+                doc.set_metadata(about)
+                if doc.can_save_incrementally():
+                    doc.saveIncr()
+                    continue
+                data = doc.tobytes(garbage=1, deflate=True)
+            path.write_bytes(data)
+        except Exception as exc:                # noqa: BLE001 - cosmetic
+            _LOG.debug("%s: not signed: %s", path.name, exc)
+    return result
 
 
 # %% Batch driver
@@ -7014,6 +7432,7 @@ def run_batch(
     flat: bool = False,
     timeout: float = 300.0,
     skip_existing: bool = False,
+    keep_old: bool = False,
     recycle_after: int = 0,
     dry_run: bool = False,
     report_memory: bool = False,
@@ -7047,6 +7466,9 @@ def run_batch(
         Per-file limit in seconds.
     skip_existing : bool
         Resume mode: leave already-converted sheets alone.
+    keep_old : bool
+        In resume mode, leave pages from older releases alone as well; see
+        :func:`outdated`.
     recycle_after : int
         Replace a worker after this many drawings; 0 = only when it holds
         more than 1.5 GB (:data:`dwg2pdf_runner.WORKER_MEMORY_MB`).
@@ -7163,7 +7585,7 @@ def run_batch(
                 break
             finished(_convert_task(source_str, out_dir_str, chain_names,
                                    spec_dict, timeout, skip_existing,
-                                   settings))
+                                   settings, keep_old))
         return rows
 
     import dwg2pdf_runner as runner
@@ -7173,7 +7595,7 @@ def run_batch(
          for i, (src, dst) in enumerate(jobs)],
         runner.plan_passes(backend_chain, workers, autocad_workers),
         {"spec": spec_dict, "settings": settings,
-         "skip_existing": skip_existing,
+         "skip_existing": skip_existing, "keep_old": keep_old,
          "empty_row": ConversionResult(source=Path()).as_row()},
         timeout=timeout, control=control, on_event=events, on_row=finished,
         should_cancel=should_cancel, retry_set_aside=retry_set_aside,
@@ -7662,7 +8084,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     group.add_argument(
         "--skip-existing", action="store_true",
-        help="leave sheets that already have a non-empty PDF (resume mode)",
+        help="leave sheets that already have an up-to-date PDF (resume mode); "
+             "pages from releases that drew something wrongly are made again",
+    )
+    group.add_argument(
+        "--keep-old", action="store_true",
+        help="with --skip-existing: leave pages from older releases, too",
     )
 
     group = parser.add_argument_group("page setup")
@@ -7973,6 +8400,7 @@ def build_parser() -> argparse.ArgumentParser:
 #: 1762-drawing run was reported as hung.
 _LIBRARY_LOGGERS = (
     "ezdxf",
+    "pyvips",
     "PIL",
     "matplotlib",
     "fontTools",
@@ -8379,6 +8807,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_root = args.out.expanduser().resolve()
 
     # -- run ---------------------------------------------------------------
+    # The first Ctrl+C ends the run in good order, a second one at once.
+    stop = threading.Event()
+
+    def interrupted(_signal, _frame) -> None:
+        if stop.is_set():
+            raise KeyboardInterrupt
+        stop.set()
+        _LOG.warning("stopping; press Ctrl+C again to stop at once")
+    try:
+        before = signal.signal(signal.SIGINT, interrupted)
+    except ValueError:                  # not the main thread
+        before = None
     started = time.perf_counter()
     rows = run_batch(
         sources,
@@ -8390,13 +8830,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         flat=args.flat,
         timeout=args.timeout,
         skip_existing=args.skip_existing,
+        keep_old=args.keep_old,
         recycle_after=args.recycle_after,
         dry_run=args.dry_run,
         report_memory=args.report_memory,
         retry_set_aside=not args.no_second_try,
         autocad_workers=args.autocad_workers,
+        should_cancel=stop.is_set,
     )
     elapsed = time.perf_counter() - started
+    if before is not None:
+        signal.signal(signal.SIGINT, before)
 
     # Quit AutoCAD HERE rather than leaving it to interpreter exit.  Doing
     # it explicitly, while the program is still in control, is what keeps
@@ -8427,6 +8871,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"in {elapsed:.1f} s wall ({' -> '.join(c.name for c in chain)})",
         file=sys.stderr,
     )
+    if stop.is_set():
+        print("Stopped: %d of %d finished. The same command with "
+              "--skip-existing goes on from here." % (len(rows), len(sources)),
+              file=sys.stderr)
+        return 130
 
     if stats["failed"] or stats["set_aside"]:
         print("\nNot converted:", file=sys.stderr)

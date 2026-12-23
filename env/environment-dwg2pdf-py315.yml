@@ -1,0 +1,43 @@
+# mamba environment for dwg2pdf 0.7 (command line and window), Python 3.15
+#
+#   mamba env create -f env/environment-dwg2pdf-py315.yml
+#   mamba activate dwg2pdf-py315
+#   python dwg2pdf_gui.py
+#
+# Works on Windows and Linux.  Nothing else has to be installed: the DWG
+# decoder and the English OCR data are in vendor/.  AutoCAD, if present, is
+# found by itself and used only as the last resort.
+#
+# Checked on 2026-12-22 with pip's resolver: every package below has a build
+# for Python 3.15 on Windows x64 and Linux x64.
+# The environment itself has not been created on a Windows machine yet.
+name: dwg2pdf-py315
+channels:
+  - conda-forge
+dependencies:
+  - python=3.15
+  - pip
+  - pip:
+      # --- needed ---------------------------------------------------------
+      - ezdxf>=1.4.5         # DXF reading and drawing
+      - pymupdf>=1.26        # PDF writing, bookmarks, built-in Tesseract
+      - numpy                # hidden-line removal, page checks
+      - pillow>=10           # image files
+      - ezdwg>=0.24          # second DWG reader, for files LibreDWG refuses
+      # --- the window -----------------------------------------------------
+      - Qt.py>=2.0           # abstraction layer; import name is Qt, not qtpy
+      - PySide6>=6.8         # the Qt binding it is written for
+      # --- recommended ----------------------------------------------------
+      - psutil               # stops a skipped file's helpers for certain
+      - pyvips>=2.2          # large scans in a tenth of the memory
+      - pyvips-binary
+      - py7zr                # 7z packaging without a 7-Zip installation
+      - threadpoolctl>=3.5   # keeps libraries from starting extra threads
+      # --- OCR for scans and images ----------------------------------------
+      # onnxruntime has no build for Python 3.15 yet (2026-12-22), so OCR uses
+      # the Tesseract inside PyMuPDF.  It reads less on drawings; for scans
+      # prefer the 3.14 environment.  When a build appears, add:
+      #   - rapidocr>=3
+      #   - onnxruntime
+      # --- Windows only ---------------------------------------------------
+      - pywin32; sys_platform == "win32"   # full AutoCAD over COM

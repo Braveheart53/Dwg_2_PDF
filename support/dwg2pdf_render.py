@@ -66,6 +66,13 @@ where :math:`\tau` is the twist angle, :math:`H` the heights and
 # Author Email: naval.antennas@gmail.com
 # Work Phone: (304) 456-2216
 # %%% Revisions
+# %%%% 0.3.1: With dwg2pdf 0.8.1.  All lettering is drawn; whatever cannot be
+#             drawn is reported.
+# %%%% 0.3.0: With dwg2pdf 0.8.0.  Heights of R12 outlines, thickness, circles
+#             and solids that hide, view layers inside blocks, title block.
+# %%%% 0.2.0: With dwg2pdf 0.7.1.  A block on a frozen layer is hidden with all
+# it contains; layers that do not plot are left out; compares the result with
+# the extents AutoCAD stored.
 # %%%% 0.1.0: First version, with dwg2pdf 0.6.0.
 # ============================================================================
 # %% Imports
@@ -75,13 +82,14 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+import re
 import struct
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 __author__ = "William W. Wallace"
-__revision__ = "0.1.0"
+__revision__ = "0.3.1"
 
 _LOG = logging.getLogger("dwg2pdf")
 
@@ -267,6 +275,78 @@ def r12_saved_views(path: Path) -> list[SavedView]:
 # ============================================================================
 # %% Put the view settings back into the document
 # ============================================================================
+def r12_elevations(path: Path) -> dict[Optional[int], float]:
+    """Height of every flat outline (POLYLINE) in an R11/R12 drawing.
+
+    LibreDWG reads this value but writes zero to the DXF, which moves the
+    outline in every view from the side.  All other kinds of objects keep
+    theirs (checked on the 122 R12 example drawings).
+
+    Returns
+    -------
+    dict
+        Handle -> elevation, for outlines whose elevation is not zero.  The
+        key ``None`` stands for outlines stored without a handle.  Empty for
+        any other release.
+    """
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return {}
+    if data[:6] != b"AC1009":
+        return {}
+    found: dict[Optional[int], float] = {}
+    try:
+        first, last, blocks, size = struct.unpack_from("<4I", data, 0x14)
+        for at, end in ((first, last), (blocks, blocks + (size & 0xFFFFFF))):
+            while at + 8 <= min(end, len(data)):
+                kind, flags, length = struct.unpack_from("<BBH", data, at)
+                if length < 4:
+                    break
+                if kind == 19 and flags & 0x04:     # POLYLINE with elevation
+                    pos = at + 8                    # type..size, layer, options
+                    if flags & 0x40:
+                        extra = data[pos]
+                        pos += 1
+                        if extra & 2:               # extended data
+                            pos += 2 + struct.unpack_from("<H", data, pos)[0]
+                    pos += (flags & 1) + (flags & 2)    # colour, line type
+                    height = struct.unpack_from("<d", data, pos)[0]
+                    pos += 16 if flags & 8 else 8       # and thickness
+                    handle = None
+                    if flags & 0x20:
+                        handle = int.from_bytes(
+                            data[pos + 1: pos + 1 + data[pos]], "big")
+                    if math.isfinite(height) and height:
+                        found[handle] = height
+                at += length
+    except (struct.error, IndexError) as exc:
+        _LOG.debug("%s: elevations not read to the end: %s",
+                   Path(path).name, exc)
+    return found
+
+
+def restore_elevations(doc, found: dict[Optional[int], float],
+                       report: "RenderReport") -> int:
+    """Put outlines back at their height.  Returns how many were moved."""
+    from ezdxf.math import Vec3
+
+    moved = lost = 0
+    for handle, height in found.items():
+        entity = (None if handle is None
+                  else doc.entitydb.get("%X" % handle))
+        if entity is None or entity.dxftype() != "POLYLINE":
+            lost += abs(height) > 1e-6
+        elif entity.is_2d_polyline:
+            before = entity.dxf.get("elevation", Vec3()).z
+            if abs(before - height) > 1e-9 * max(1.0, abs(height)):
+                entity.dxf.elevation = Vec3(0, 0, height)
+                moved += 1
+    if lost:
+        report.problem("height of %d outline(s) not known" % lost)
+    return moved
+
+
 def _mview_from_xdata(viewport) -> Optional[tuple[dict, list[str]]]:
     """The view stored in a VIEWPORT's ``ACAD`` extended data, if any."""
     try:
@@ -513,6 +593,75 @@ def view_hides(vp) -> bool:
                 or int(vp.dxf.get("flags", 0) or 0) & 0x800)
 
 
+#: Aids for working on a model that AutoCAD does not put on paper.
+NEVER_PLOTTED = ("LIGHT", "SUN", "CAMERA")
+
+
+def lay_flat(entity) -> None:
+    """Make a direction that is flat but for rounding exactly flat."""
+    normal = entity.dxf.get("extrusion")
+    if normal is not None and 0 < abs(normal[0]) + abs(normal[1]) \
+            < 1e-6 * abs(normal[2]):
+        entity.dxf.extrusion = (0, 0, math.copysign(1.0, normal[2]))
+
+
+#: Objects that can have a thickness, and those that hide what is behind them
+#: even without one (AutoCAD help, HIDE command).
+BODIES = ("LINE", "CIRCLE", "ARC", "SOLID", "TRACE", "POLYLINE", "LWPOLYLINE")
+CAPPED = ("CIRCLE", "SOLID", "TRACE")
+
+
+def outline_of(entity) -> tuple[list, set[int], bool]:
+    """Outline of a flat object in world coordinates.
+
+    Returns
+    -------
+    tuple
+        The points, the numbers of the points that are corners, and whether
+        the outline is closed.  Curves are given as short straight pieces.
+    """
+    kind = entity.dxftype()
+    if kind == "LINE":
+        return [entity.dxf.start, entity.dxf.end], {0, 1}, False
+    if kind in ("SOLID", "TRACE"):
+        points = list(entity.wcs_vertices())
+        return points, set(range(len(points))), True
+    if kind == "CIRCLE":
+        points = list(entity.vertices([k * 7.5 for k in range(48)]))
+        return points, set(), True
+    from ezdxf.path import make_path
+
+    path = make_path(entity)
+    points, corners = [path.start], {0}
+    for piece in path.sub_paths():
+        here = piece.start
+        for command in piece.commands():
+            points += list(_single(here, command).flattening(
+                0.01, segments=8))[1:]
+            corners.add(len(points) - 1)
+            here = command.end
+    closed = kind != "ARC" and bool(entity.is_closed)
+    if closed and len(points) > 2 and points[0].isclose(points[-1],
+                                                        abs_tol=1e-9):
+        corners.discard(len(points) - 1)
+        points.pop()
+    return points, corners, closed
+
+
+def _single(start, command):
+    """A path that consists of one command."""
+    from ezdxf.path import Command, Path as Outline
+
+    path = Outline(start)
+    if command.type == Command.CURVE4_TO:
+        path.curve4_to(command.end, command.ctrl1, command.ctrl2)
+    elif command.type == Command.CURVE3_TO:
+        path.curve3_to(command.end, command.ctrl)
+    else:
+        path.line_to(command.end)
+    return path
+
+
 def _make_frontend(doc, backend, config, report: RenderReport,
                    texts: Optional[list[TextItem]], hidden_lines: bool):
     """Build the ezdxf front end used here.
@@ -522,13 +671,52 @@ def _make_frontend(doc, backend, config, report: RenderReport,
     """
     import ezdxf.bbox as ezbbox
     from ezdxf.addons.drawing import Frontend, RenderContext
+    from ezdxf.addons.drawing.properties import layer_key
     from ezdxf.math import OCS, Matrix44, Vec3
+
+    class SheetContext(RenderContext):
+        """AutoCAD's layer rules where ezdxf's differ.
+
+        * A block on a FROZEN layer is hidden with all it contains.  On a
+          layer that is only switched OFF, the objects in the block that have
+          a layer of their own stay visible; ezdxf does that for both.
+        * What AutoCAD does not plot is not drawn: layers marked as not
+          plotting, and ``Defpoints`` always.
+        """
+
+        def __init__(self, source=None, **kwargs) -> None:
+            self.frozen_keys: frozenset = frozenset() if source is None else \
+                frozenset(layer_key(layer.dxf.name) for layer in source.layers
+                          if layer.is_frozen())
+            kwargs.setdefault("export_mode", True)
+            super().__init__(source, **kwargs)
+
+        def from_viewport(self, vp):
+            made = super().from_viewport(vp)
+            if made is not self:
+                made.frozen_keys = self.frozen_keys | {
+                    layer_key(name) for name in vp.frozen_layers}
+            return made
+
+        def resolve_layer_properties(self, layer):
+            found = super().resolve_layer_properties(layer)
+            if layer_key(layer.dxf.name) == "defpoints":
+                found.is_visible = False
+            return found
+
+        def resolve_visible(self, entity, *, resolved_layer=None):
+            if entity.dxftype() == "INSERT" and layer_key(
+                    resolved_layer or self.resolve_layer(entity)
+                    ) in self.frozen_keys:
+                return False
+            return super().resolve_visible(entity,
+                                           resolved_layer=resolved_layer)
 
     class SheetFrontend(Frontend):
         """ezdxf front end that can also look at the model sideways."""
 
         def __init__(self) -> None:
-            super().__init__(RenderContext(doc), backend, config=config,
+            super().__init__(SheetContext(doc), backend, config=config,
                              bbox_cache=ezbbox.Cache())
             #: (direction, target) -> [(rotated copy, bounding box), ...]
             self._rotated: dict = {}
@@ -536,8 +724,97 @@ def _make_frontend(doc, backend, config, report: RenderReport,
             #: removed is being collected, else ``None``.
             self._edges: Optional[list] = None
             self._faces: list = []
+            #: What is missing from the page -> the objects, each once.
+            self.lost: dict[str, set] = {}
             if texts is not None:
                 self._capture_text()
+
+        def draw_entities_callback(self, ctx, entities) -> None:
+            """Use the view's own layer settings for all it shows.
+
+            ezdxf goes back to the settings of the whole drawing for the
+            contents of a block, so a layer frozen in one view only was
+            still drawn there when the object was part of a block.
+            """
+            before, self.ctx = self.ctx, ctx
+            try:
+                super().draw_entities_callback(ctx, entities)
+            finally:
+                self.ctx = before
+
+        # -- lettering that ezdxf leaves out ---------------------------
+        def draw_text_entity(self, entity, properties) -> None:
+            """Lettering in space, and lettering that only seems to be.
+
+            ezdxf leaves out all text that does not lie flat, and calls a
+            text tilted as soon as its direction is not exactly (0, 0, 1).  In
+            many drawings it is (2e-17, 2e-17, 1), so whole parts lists were
+            missing.
+            """
+            lay_flat(entity)
+            super().draw_text_entity(entity, properties)
+
+        def draw_mtext_entity(self, entity, properties) -> None:
+            lay_flat(entity)
+            super().draw_mtext_entity(entity, properties)
+
+        def draw_text_entity_3d(self, entity, properties) -> None:
+            """Text seen at an angle, drawn as outlines in space."""
+            from ezdxf.addons.text2path import make_path_from_str
+
+            words = entity.plain_text()
+            if not words.strip():
+                return
+            high = float(entity.dxf.height)
+            outline = make_path_from_str(
+                words, self.get_font_face(properties), size=high,
+                align=entity.get_align_enum(), length=entity.fit_length())
+            if not len(outline):
+                return
+            box = ezbbox.BoundingBox(outline.control_vertices())
+            turn = entity.wcs_transformation_matrix()
+            letters = list(outline.transform(turn).sub_paths())
+            facing = abs(turn.transform_direction(Vec3(0, 0, 1)).normalize().z)
+            if facing < 1e-3:               # edge on: a line, as in AutoCAD
+                for letter in letters:
+                    self.pipeline.draw_path(letter, properties)
+                return
+            self.pipeline.draw_filled_paths(letters, properties)
+            if texts is not None:
+                m = self.pipeline.clipping_portal.transform_matrix(turn)
+                o, a, u = m.transform_vertices((
+                    Vec3(box.extmin.x, 0), Vec3(box.extmax.x, 0),
+                    Vec3(box.extmin.x, high)))
+                texts.append(TextItem(words.strip(), (o.x, o.y), (a.x, a.y),
+                                      (u.x, u.y)))
+
+        def draw_ole2frame_entity(self, entity, properties) -> None:
+            """ezdxf draws a grey box for an embedded table or picture."""
+            self.lose("embedded object (OLE)", entity)
+            super().draw_ole2frame_entity(entity, properties)
+
+        def draw_image_entity(self, entity, properties) -> None:
+            """A picture that is linked and not there."""
+            from ezdxf.addons.drawing.frontend import _find_image_path
+
+            linked = entity.image_def
+            where = self.ctx.document_dir
+            if entity.dxf.flags & entity.SHOW_IMAGE and (
+                    linked is None or where is None or not Path(
+                        _find_image_path(where, linked.dxf.filename)).is_file()):
+                self.lose("linked picture that was not found", entity)
+            if linked is not None:
+                super().draw_image_entity(entity, properties)
+
+        def draw_composite_entity(self, entity, properties) -> None:
+            """An external drawing (XREF) has no content here."""
+            if entity.dxftype() == "INSERT":
+                block = entity.block()
+                if block is None or block.block.is_xref:
+                    self.lose("external drawing that is not in the file"
+                              if block is not None else "missing block", entity)
+                    return
+            super().draw_composite_entity(entity, properties)
 
         # -- text ------------------------------------------------------
         def _capture_text(self) -> None:
@@ -613,9 +890,109 @@ def _make_frontend(doc, backend, config, report: RenderReport,
                                                 properties)
 
         def draw_solid_entity(self, entity, properties) -> None:
-            if self._edges is not None and entity.dxftype() == "3DFACE":
-                self._faces.append(list(entity.wcs_vertices()))
+            """3DFACE, SOLID and TRACE.
+
+            AutoCAD fills a SOLID only when it is seen square on and hidden
+            lines are not removed; otherwise it shows the outline.
+            """
+            corners = list(entity.wcs_vertices())
+            if entity.dxftype() == "3DFACE":
+                if self._edges is not None:
+                    self._faces.append(corners)
+            elif len(corners) > 2:
+                normal = (corners[1] - corners[0]).cross(
+                    corners[2] - corners[0])
+                size = normal.magnitude
+                if self._edges is not None or (
+                        size > 0 and abs(normal.z) < 0.99999 * size):
+                    for a, b in zip(corners, corners[1:] + corners[:1]):
+                        self.pipeline.draw_line(a, b, properties)
+                    return
             super().draw_solid_entity(entity, properties)
+
+        # -- thickness and opaque flat objects -------------------------
+        def draw_entity(self, entity, properties) -> None:
+            """Draw an object, then its sides if it has a thickness.
+
+            Thickness is how solids were drawn before there were solids: a
+            plate is its outline with a thickness.  ezdxf ignores it, so in
+            every view from the side a plate was a single line.
+            """
+            super().draw_entity(entity, properties)
+            kind = entity.dxftype()
+            if kind not in BODIES or (kind == "POLYLINE"
+                                      and not entity.is_2d_polyline):
+                return
+            thick = float(entity.dxf.get("thickness", 0) or 0)
+            hiding, capped = self._edges is not None, kind in CAPPED
+            if not thick and not (hiding and capped):
+                return
+            try:
+                points, corners, closed = outline_of(entity)
+            except Exception as exc:            # noqa: BLE001
+                report.problem("thickness of a %s not drawn: %s" % (kind, exc))
+                return
+            if len(points) < 2:
+                return
+            if hiding and capped:
+                self._faces.append(points)
+            if not thick:
+                return
+            shift = Vec3(entity.dxf.get("extrusion", (0, 0, 1))).normalize(thick)
+            above = [q + shift for q in points]
+            ring = list(range(len(points))) + ([0] if closed else [])
+            if hiding:
+                if capped:
+                    self._faces.append(above)
+                self._faces.extend([points[a], points[b], above[b], above[a]]
+                                   for a, b in zip(ring, ring[1:]))
+            if not hiding and math.hypot(shift.x, shift.y) < 1e-6 * abs(thick):
+                return                      # seen from above: nothing to add
+            if kind in ("CIRCLE", "ARC"):
+                # A curved side shows where it turns away from the viewer.
+                side = [q.x * shift.y - q.y * shift.x for q in points]
+                corners = {side.index(min(side)), side.index(max(side)),
+                           *(corners if kind == "ARC" else ())}
+            self.pipeline.enter_entity(entity, properties)
+            for a, b in zip(ring, ring[1:]):
+                self.pipeline.draw_line(above[a], above[b], properties)
+            for k in sorted(corners):
+                self.pipeline.draw_line(points[k], above[k], properties)
+            self.pipeline.exit_entity(entity)
+
+        def lose(self, what: str, entity) -> None:
+            """Note that something is missing from the page."""
+            origin = entity.source_of_copy or entity
+            self.lost.setdefault(what, set()).add(
+                origin.dxf.get("handle") or id(origin))
+
+        def skip_entity(self, entity, msg: str) -> None:
+            """Nothing is left out silently.
+
+            Hidden objects are meant to be missing, and AutoCAD does not show
+            lettering without height or faces without corners either.  Every
+            other reason means that the page is incomplete.  An object on a
+            layer that is off, not frozen, still hides what is behind it.
+            """
+            super().skip_entity(entity, msg)
+            kind = entity.dxftype()
+            if kind not in NEVER_PLOTTED and msg not in (
+                    "invisible", "text height too small",
+                    "missing required vertex attribute"):
+                self.lose(kind, entity)
+            if (self._edges is None or msg != "invisible"
+                    or kind not in (*BODIES, "3DFACE")
+                    or entity.dxf.get("invisible", 0)
+                    or layer_key(self.ctx.resolve_layer(entity))
+                    in self.ctx.frozen_keys):
+                return
+            if kind in ("POLYLINE", "LWPOLYLINE") and not (
+                    entity.dxf.get("thickness", 0) or kind == "POLYLINE" and (
+                        entity.is_poly_face_mesh or entity.is_polygon_mesh)):
+                return
+            before = len(self._edges)
+            self.draw_entity(entity, self.ctx.resolve_all(entity))
+            del self._edges[before:]
 
         # -- hidden lines ----------------------------------------------
         def _draw_with_hiding(self, context, entities, crumb) -> None:
@@ -746,6 +1123,13 @@ def _make_frontend(doc, backend, config, report: RenderReport,
                         copy.doc = entity.doc
                         copy.transform(turn)
                         box = ezbbox.extents((copy,), fast=True)
+                        if box.has_data and copy.is_supported_dxf_attrib(
+                                "thickness") and copy.dxf.get("thickness", 0):
+                            shift = Vec3(copy.dxf.get(
+                                "extrusion", (0, 0, 1))).normalize(
+                                    copy.dxf.thickness)
+                            box.extend([box.extmin + shift,
+                                        box.extmax + shift])
                     except Exception as exc:    # noqa: BLE001
                         lost += 1
                         _LOG.debug("cannot turn %s for a tilted view: %s",
@@ -776,12 +1160,16 @@ SCALE_LADDER = (1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 100, 120, 192,
                 240, 480, 0.5, 0.25)
 
 #: A border may be this much smaller or larger than its sheet.
-_SHEET_MIN, _SHEET_MAX = 0.88, 1.02
+_SHEET_MIN, _SHEET_MAX = 0.86, 1.02
+#: Proportions this close mean that an outline IS a sheet, drawn larger.
+_SAME_SHAPE = 0.001
+#: Largest enlargement of a paper space sheet that is still recognised.
+_GROWN_MAX = 4.0
 
 
 def match_sheet(width: float, height: float, sheets: dict,
                 units_mm: Sequence[tuple[float, str]],
-                scales: Sequence[float]):
+                scales: Sequence[float], grown: bool = False):
     """Find the standard sheet a border was drawn for.
 
     Parameters
@@ -794,6 +1182,11 @@ def match_sheet(width: float, height: float, sheets: dict,
         Millimetres per drawing unit to try, best first.
     scales : sequence of float
         Drawing units per paper unit to try, best first.
+    grown : bool
+        Also recognise the outline of a sheet drawn too large, as some
+        draughtsmen did in paper space to keep one view at true scale: 49.5 x
+        38.25 inches is ANSI E times 1.125.  The proportions must then agree
+        to a thousandth, and the largest sheet that is smaller wins.
 
     Returns
     -------
@@ -808,12 +1201,37 @@ def match_sheet(width: float, height: float, sheets: dict,
 
     .. math:: r_w = \\frac{w\\,\\mu}{S\\,W}
 
-    A sheet fits when :math:`0.88 \\le r_w, r_h \\le 1.02` and the two ratios
+    A sheet fits when :math:`0.86 \\le r_w, r_h \\le 1.02` and the two ratios
     agree within 0.06.  The first scale with a fit wins and, within it, the
     sheet with the smallest :math:`|1-r_w| + |1-r_h|`.
     """
     if not (width > 0 and height > 0):
         return None
+    if grown:
+        plain = match_sheet(width, height, sheets, units_mm, scales)
+        if plain is not None:
+            fit = [width * plain[3] / plain[1], height * plain[3] / plain[2]]
+            if abs(fit[0] - fit[1]) <= 0.01:
+                return plain
+        best = None
+        for unit, unit_name in units_mm[:1]:
+            for name, (a, b) in sheets.items():
+                if a <= 0 or b <= 0:
+                    continue
+                page = (max(a, b), min(a, b)) if width >= height \
+                    else (min(a, b), max(a, b))
+                times = width * unit / page[0]
+                if (_SHEET_MAX < times <= _GROWN_MAX
+                        and abs(height * unit / page[1] / times - 1)
+                        <= _SAME_SHAPE
+                        and (best is None or times < best[0])):
+                    best = (times, name, page, unit, unit_name)
+        if best is None:
+            return plain
+        times, name, page, unit, unit_name = best
+        return (name, page[0], page[1], unit / times,
+                "border %.4g x %.4g %s, %.4g times the sheet"
+                % (width, height, unit_name, times))
     for scale in scales:
         if not scale > 0:
             continue
@@ -839,6 +1257,49 @@ def match_sheet(width: float, height: float, sheets: dict,
                         "border %.4g x %.4g %s at 1:%g"
                         % (width / scale, height / scale, unit_name, scale))
     return None
+
+
+#: "D10306M019": the number of a drawing that starts with its size.
+_NUMBERED = re.compile(r"^([A-F])\s?\d{5}[A-Z0-9-]*$")
+#: "1=2", "SCALE: 1:5", "4 : 1".
+_SCALED = re.compile(r"^(?:SCALE\W*)?(\d+(?:\.\d+)?)\s*[=:]\s*(\d+(?:\.\d+)?)$",
+                     re.IGNORECASE)
+
+
+def sheet_hints(texts: Sequence[TextItem]) -> tuple[list[str], list[float]]:
+    """What the title block says about the sheet.
+
+    B and D size have the same proportions, and so have A, C and E.  A border
+    of 29.55 x 19.55 inches is therefore D at 1:1 as well as B at 1:2, and
+    only the lettering can tell.
+
+    Returns
+    -------
+    tuple
+        Size letters, most likely first: the letter under the word SIZE, then
+        letters that lead a drawing number, tallest lettering first.  And the
+        stated scales, as drawing units per paper unit.
+    """
+    def height(item) -> float:
+        return math.dist(item.origin, item.up)
+
+    letters, scales = [], []
+    single = [t for t in texts if len(t.text) == 1 and t.text in "ABCDEF"]
+    for label in texts:
+        if label.text.upper().strip(" .:") != "SIZE":
+            continue
+        reach = 6 * height(label)
+        near = sorted((math.dist(label.origin, t.origin), t.text) for t in single
+                      if math.dist(label.origin, t.origin) <= reach)
+        letters += [text for _far, text in near[:1]]
+    numbered = [(-height(t), _NUMBERED.match(t.text)) for t in texts]
+    letters += [m.group(1) for _h, m in sorted(
+        (pair for pair in numbered if pair[1]), key=lambda pair: pair[0])]
+    for item in texts:
+        found = _SCALED.match(item.text.strip())
+        if found and float(found.group(1)) > 0 and float(found.group(2)) > 0:
+            scales.append(float(found.group(2)) / float(found.group(1)))
+    return list(dict.fromkeys(letters)), list(dict.fromkeys(scales))
 
 
 def trimmed_box(backend, factor: float = 20.0, share: float = 0.02):
@@ -1078,6 +1539,10 @@ def draw_layout(doc, layout, config, report: RenderReport, *,
             report.note("%d view(s) show nothing" % empty)
         if off:
             report.note("%d view(s) are switched off in the drawing" % off)
+    if front.lost:
+        report.problem("not drawn: " + ", ".join(
+            "%d %s" % (len(objects), what) for what, objects
+            in sorted(front.lost.items())))
     front.pipeline.finalize()
     report.primitives += len(backend.records)
     return backend, texts or []
@@ -1174,6 +1639,46 @@ def check_document(doc, report: RenderReport) -> None:
         loose += sum(1 for e in block if e.dxftype() == "VERTEX")
     if loose:
         report.problem("%d polyline point(s) lost their polyline" % loose)
+
+
+def beyond_stored_extents(doc, layout, box) -> str:
+    """A remark when the drawing reaches past the extents AutoCAD stored.
+
+    AutoCAD writes into every file how far the visible objects reach, and
+    that value only ever grows until the drawing is regenerated.  Something
+    drawn outside of it is something AutoCAD does not show.  This is how two
+    sheets with blocks on frozen layers would have been noticed.
+    """
+    def usable(low, high) -> bool:
+        try:
+            values = [float(v) for v in (*tuple(low)[:2], *tuple(high)[:2])]
+        except (TypeError, ValueError):
+            return False
+        return (all(math.isfinite(v) and abs(v) < 1e19 for v in values)
+                and values[2] > values[0] and values[3] > values[1]
+                # What a new drawing starts with, never brought up to date.
+                and values not in ([0, 0, 420, 297], [0, 0, 12, 9]))
+
+    pairs = []
+    if layout.is_modelspace:
+        pairs.append((doc.header.get("$EXTMIN"), doc.header.get("$EXTMAX")))
+    else:
+        dxf = layout.dxf_layout.dxf
+        pairs.append((dxf.get("extmin"), dxf.get("extmax")))
+        if len(doc.layouts) == 2:
+            pairs.append((doc.header.get("$PEXTMIN"),
+                          doc.header.get("$PEXTMAX")))
+    for low, high in pairs:
+        if not usable(low, high):
+            continue
+        size = max(high[0] - low[0], high[1] - low[1])
+        over = max(low[0] - box.extmin.x, low[1] - box.extmin.y,
+                   box.extmax.x - high[0], box.extmax.y - high[1]) / size
+        if over > 0.02:
+            return ("reaches %.0f %% past the extents AutoCAD stored; perhaps "
+                    "something is shown that AutoCAD hides" % (100 * over))
+        return ""
+    return ""
 
 
 def census(layout) -> Counter:

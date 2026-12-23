@@ -1,6 +1,6 @@
-# mamba environment for dwg2pdf 0.6 (command line and window), Python 3.14
+# mamba environment for dwg2pdf 0.7 (command line and window), Python 3.14
 #
-#   mamba env create -f environment-dwg2pdf-py314.yml
+#   mamba env create -f env/environment-dwg2pdf-py314.yml
 #   mamba activate dwg2pdf-py314
 #   python dwg2pdf_gui.py
 #
@@ -39,6 +39,6 @@ dependencies:
       # card replace the next line:
       #   AMD or nVidia, Windows:   onnxruntime-directml
       #   nVidia (CUDA):            onnxruntime-gpu
-      - onnxruntime-gpu
+      - onnxruntime
       # --- Windows only ---------------------------------------------------
       - pywin32; sys_platform == "win32"   # full AutoCAD over COM

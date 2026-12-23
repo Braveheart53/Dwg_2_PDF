@@ -18,6 +18,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from where import ROOT, WORK, clean_up    # noqa: E402,F401  (first: sets the paths)
 import dwg2pdf as engine
 import dwg2pdf_autocad as autocad
 import dwg2pdf_render as render
@@ -270,6 +271,7 @@ def test_sheets() -> None:
              "ISO A0 (1189.00 x 841.00 MM)"),
             ((43.0 * 48, 33.0 * 48), {"DIMSCALE": 48.0},
              "ANSI E (44.00 x 34.00 Inches)"),
+            ((14.77, 9.775), {}, "ANSI B (17.00 x 11.00 Inches)"),
             ((34.0 * 24, 22.0 * 24), {}, "ANSI D (34.00 x 22.00 Inches)")):
         cad = AutoCAD(extents={"Model": size}, variables=variables)
         (pdfs, sheets, failures, ended), folder = plot(cad)
@@ -294,7 +296,15 @@ def test_sheets() -> None:
                                   [(25.4, "in")], [1])
         differ += (theirs[0] if theirs else None) != (ours[0] if ours
                                                       else None)
-    chk("AutoCAD and dwg2pdf choose the same sheet for 400 sizes",
+        # On a sheet, outlines drawn too large count as well.
+        k = 1 + (i % 25) / 10
+        w, h = (44 * k, 34 * k) if i % 2 else (34 * k, 22 * k)
+        theirs = cad.call("d2p:sheet", [w, h, None])
+        ours = render.match_sheet(w, h, sheets, [(25.4, "in")], [1],
+                                  grown=True)
+        differ += (theirs[0] if theirs else None) != (ours[0] if ours
+                                                      else None)
+    chk("AutoCAD and dwg2pdf choose the same sheet for 800 sizes",
         differ == 0)
 
 
@@ -388,4 +398,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _code = main()
+    if not _code:
+        clean_up()
+    sys.exit(_code)

@@ -1,7 +1,7 @@
-# mamba environment for dwg2pdf 0.6 (command line and window), Python 3.15
+# mamba environment for dwg2pdf 0.7 (command line and window), Python 3.12
 #
-#   mamba env create -f environment-dwg2pdf-py315.yml
-#   mamba activate dwg2pdf-py315
+#   mamba env create -f env/environment-dwg2pdf-py312.yml
+#   mamba activate dwg2pdf-py312
 #   python dwg2pdf_gui.py
 #
 # Works on Windows and Linux.  Nothing else has to be installed: the DWG
@@ -9,13 +9,13 @@
 # found by itself and used only as the last resort.
 #
 # Checked on 2026-12-22 with pip's resolver: every package below has a build
-# for Python 3.15 on Windows x64 and Linux x64.
+# for Python 3.12 on Windows x64 and Linux x64.
 # The environment itself has not been created on a Windows machine yet.
-name: dwg2pdf-py315
+name: dwg2pdf-py312
 channels:
   - conda-forge
 dependencies:
-  - python=3.15
+  - python=3.12
   - pip
   - pip:
       # --- needed ---------------------------------------------------------
@@ -34,10 +34,11 @@ dependencies:
       - py7zr                # 7z packaging without a 7-Zip installation
       - threadpoolctl>=3.5   # keeps libraries from starting extra threads
       # --- OCR for scans and images ----------------------------------------
-      # onnxruntime has no build for Python 3.15 yet (2026-12-22), so OCR uses
-      # the Tesseract inside PyMuPDF.  It reads less on drawings; for scans
-      # prefer the 3.14 environment.  When a build appears, add:
-      #   - rapidocr>=3
-      #   - onnxruntime
+      - rapidocr>=3
+      # Exactly ONE onnxruntime package may be installed.  For a graphics
+      # card replace the next line:
+      #   AMD or nVidia, Windows:   onnxruntime-directml
+      #   nVidia (CUDA):            onnxruntime-gpu
+      - onnxruntime
       # --- Windows only ---------------------------------------------------
       - pywin32; sys_platform == "win32"   # full AutoCAD over COM

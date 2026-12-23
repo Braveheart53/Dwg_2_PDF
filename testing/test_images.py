@@ -18,6 +18,7 @@ import sys
 
 from pathlib import Path                      # noqa: E402
 
+from where import ROOT, WORK, clean_up    # noqa: E402,F401  (first: sets the paths)
 import dwg2pdf as engine                      # noqa: E402
 
 
@@ -42,7 +43,7 @@ def _ensure_fixtures() -> None:
 
 # %% State
 RESULTS = {"pass": 0, "fail": 0}
-OUT = Path("/tmp/dwg2pdf_imgtest")
+OUT = WORK / "imgtest"
 
 
 # %% Helpers
@@ -163,7 +164,7 @@ def test_large_scans() -> None:
     from PIL import Image
     Image.MAX_IMAGE_PIXELS = None
 
-    big = Path("/tmp/dwg2pdf_bigscan.tif")
+    big = WORK / "bigscan.tif"
     if not big.is_file():
         from PIL import ImageDraw
         # ~244 MP bilevel, the size and mode the failing scans were.
@@ -227,6 +228,128 @@ def test_decoder() -> None:
         engine.ImageBackend._vips_module = saved
 
 
+def _both_readers():
+    """Run a check with libvips, when it is there, and with Pillow alone."""
+    saved = engine.ImageBackend._vips_module
+    try:
+        if engine.ImageBackend._vips() is not None:
+            yield "libvips"
+        engine.ImageBackend._vips_module = None
+        yield "Pillow"
+    finally:
+        engine.ImageBackend._vips_module = saved
+
+
+def _sheet(size=(3000, 2000)):
+    """A one-bit picture that looks a little like a drawing."""
+    from PIL import Image, ImageDraw
+
+    image = Image.new("1", size, 1)
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((40, 40, size[0] - 40, size[1] - 40), outline=0, width=6)
+    for step in range(10):
+        draw.line((60, 60 + step * 190, size[0] - 60, 90 + step * 185),
+                  fill=0, width=3)
+        draw.ellipse((200 + 250 * step, 300, 400 + 250 * step, 500), outline=0)
+    return image
+
+
+def _interrupted(source: Path, target: Path, keep: float) -> None:
+    """Make of a good fax TIFF what a scanner leaves when it is stopped.
+
+    The list of blocks has no entries, and the last blocks are missing.
+    """
+    import struct
+
+    from PIL import Image
+
+    with Image.open(source) as image:
+        tags = image.tag_v2
+        starts, sizes = tags[273], tags[279]
+        rows, size = tags[278], image.size
+    raw = source.read_bytes()
+    data = b"".join(raw[a:a + n] for a, n in zip(starts, sizes))
+    entries = [(256, 4, 1, size[0]), (257, 4, 1, size[1]), (258, 3, 1, 1),
+               (259, 3, 1, 4), (262, 3, 1, 0), (266, 3, 1, 1), (273, 4, 0, 0),
+               (277, 3, 1, 1), (278, 4, 1, rows), (279, 4, 0, 0),
+               (282, 5, 1, 0), (283, 5, 1, 0), (296, 3, 1, 2)]
+    after = 8 + 6 + 12 * len(entries)
+    entries = [(tag, kind, many, after if kind == 5 else value)
+               for tag, kind, many, value in entries]
+    target.write_bytes(
+        b"II*\0" + struct.pack("<I", 8) + struct.pack("<H", len(entries))
+        + b"".join(struct.pack("<HHII", *e) for e in entries) + b"\0" * 4
+        + struct.pack("<II", 200, 1) + data[:int(len(data) * keep)])
+
+
+def test_line_art() -> None:
+    """One-bit scans: every pixel kept, one bit each, a bookmark."""
+    from PIL import Image, ImageChops
+
+    pymupdf = _pymupdf()
+    image = _sheet()
+    source = WORK / "scan.tif"
+    image.save(source, compression="group4", dpi=(600, 600))
+    for name in _both_readers():
+        row = engine.ImageBackend(timeout=120).convert(
+            source, OUT / ("scan_" + name), engine.PageSpec(paper="AUTO"))
+        with pymupdf.open(row.outputs[0]) as doc:
+            ref = doc[0].get_images(full=True)[0]
+            back = pymupdf.Pixmap(doc, ref[0])
+            back = Image.frombytes("L", (back.width, back.height), back.samples)
+            chk(name + ": a 600 dpi scan keeps all its pixels, at one bit",
+                ref[2:5] == (3000, 2000, 1))
+            chk(name + ": and every pixel is the same",
+                ImageChops.difference(back, image.convert("L")).getbbox() is None)
+            chk(name + ": the page has the size of the sheet",
+                abs(doc[0].rect.width - 360) < 0.5)
+            chk(name + ": the PDF has a bookmark with the file's name",
+                doc.get_toc() == [[1, "scan", 1]])
+
+
+def test_damaged() -> None:
+    """A damaged scan is saved as far as possible, and is never called ok."""
+    from PIL import Image
+
+    pymupdf = _pymupdf()
+    image = _sheet()
+    good, broken = WORK / "good.tif", WORK / "broken.tif"
+    image.save(good, compression="group4", dpi=(200, 200),
+               tiffinfo={278: 128})
+    _interrupted(good, broken, 0.6)
+    half = WORK / "half.jpg"
+    image.convert("RGB").save(WORK / "whole.jpg", quality=90, dpi=(200, 200))
+    data = (WORK / "whole.jpg").read_bytes()
+    half.write_bytes(data[:len(data) // 2])
+    Image.new("1", (800, 600), 1).save(WORK / "white.tif", dpi=(100, 100))
+    rubbish = WORK / "rubbish.tif"
+    rubbish.write_bytes(b"II*\0" + bytes(range(256)) * 8)
+    for name in _both_readers():
+        folder = OUT / ("damaged_" + name)
+        run = lambda path: engine.ImageBackend(timeout=120).convert(
+            path, folder, engine.PageSpec(paper="AUTO"))
+        row = run(broken)
+        chk(name + ": an interrupted scan is 'partial'", row.status == "partial")
+        chk(name + ": and says how much was recovered",
+            "rows" in "".join(row.problems))
+        with pymupdf.open(row.outputs[0]) as doc:
+            page = doc[0].get_pixmap(dpi=72, colorspace=pymupdf.csGRAY)
+            top = min(page.samples[:page.stride * (page.height // 3)])
+            end = min(page.samples[-page.stride * (page.height // 5):])
+            chk(name + ": its upper part is drawn", top < 128)
+            chk(name + ": what is missing stays white", end == 255)
+            chk(name + ": and the page keeps its full size",
+                abs(doc[0].rect.width - 1080) < 1
+                and abs(doc[0].rect.height - 720) < 1)
+        row = run(half)
+        chk(name + ": half a JPEG is 'partial', not lost",
+            row.status == "partial" and bool(row.outputs))
+        row = run(WORK / "white.tif")
+        chk(name + ": a page with nothing on it is reported",
+            row.status == "partial" and "nothing visible" in row.problems[0])
+        chk(name + ": rubbish fails", run(rubbish).status == "failed")
+
+
 def run_test() -> int:
     """Run every check and report."""
     _ensure_fixtures()
@@ -240,10 +363,15 @@ def run_test() -> int:
     test_transparency()
     test_large_scans()
     test_decoder()
+    test_line_art()
+    test_damaged()
     print("\n  %d passed, %d failed" % (RESULTS["pass"], RESULTS["fail"]))
     return 0 if RESULTS["fail"] == 0 else 1
 
 
 # %% Entry point
 if __name__ == "__main__":
-    sys.exit(run_test())
+    _code = run_test()
+    if not _code:
+        clean_up()
+    sys.exit(_code)

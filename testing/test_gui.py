@@ -31,6 +31,7 @@ _SETTINGS = tempfile.mkdtemp(prefix="d2p_gui_")
 os.environ["DWG2PDF_SETTINGS"] = os.path.join(_SETTINGS, "settings.ini")
 from Qt import QtWidgets                     # noqa: E402
 
+from where import ROOT, WORK, clean_up    # noqa: E402,F401  (first: sets the paths)
 import dwg2pdf as engine                     # noqa: E402
 
 
@@ -270,8 +271,8 @@ def check_cli_gui_parity() -> None:
     """
     import re
 
-    eng_src = Path("dwg2pdf.py").read_text(encoding="utf-8")
-    gui_src = Path("dwg2pdf_gui.py").read_text(encoding="utf-8")
+    eng_src = (ROOT / "dwg2pdf.py").read_text(encoding="utf-8")
+    gui_src = (ROOT / "dwg2pdf_gui.py").read_text(encoding="utf-8")
     flags = sorted(set(re.findall(
         r'add_argument\(\s*\n?\s*"(--[a-z0-9-]+)"', eng_src)))
     chk("engine exposes a plausible number of options", len(flags) >= 40)
@@ -303,7 +304,7 @@ def check_setting_keys_cover_gui() -> None:
     """
     import re
 
-    gui_src = Path("dwg2pdf_gui.py").read_text(encoding="utf-8")
+    gui_src = (ROOT / "dwg2pdf_gui.py").read_text(encoding="utf-8")
     by_class = {cls.__name__: name
                 for name, cls in engine.BACKENDS_BY_NAME.items()}
 
@@ -327,7 +328,7 @@ def check_setting_keys_cover_gui() -> None:
 
 def check_new_controls_present() -> None:
     """The 0.5.2 controls exist and are wired to the command the engine gets."""
-    gui_src = Path("dwg2pdf_gui.py").read_text(encoding="utf-8")
+    gui_src = (ROOT / "dwg2pdf_gui.py").read_text(encoding="utf-8")
     for widget, flag in (
         ("device_edit", "--acad-device"),
         ("probe_spin", "--acad-probe-timeout"),
@@ -341,6 +342,99 @@ def check_new_controls_present() -> None:
         chk("%s exists and emits %s" % (widget, flag),
             ("self.%s = " % widget) in gui_src and flag in gui_src)
 
+
+
+def check_pop_up_help(app) -> None:
+    """Every control explains itself, in three ways."""
+    import dwg2pdf_help as helptext
+    from Qt import QtCore, QtGui, QtTest, QtWidgets
+
+    win = gui.MainWindow()
+    win.show()
+    app.processEvents()
+    helper, popup = win.helper, win.helper.popup
+    controls = helper.controls()
+    # A Skip button exists only while something is being converted.
+    line = win.active
+    chk("the window has its controls (%d)" % len(controls),
+        len(controls) > 80)
+
+    def called(widget) -> str:
+        caption = widget.text() if hasattr(widget, "text") else ""
+        return helper.names.get(id(widget)) or "%s %r" % (
+            type(widget).__name__, caption)
+    silent = [called(w) for w in controls if helper.topic(w) is None
+              or len(helper.text(w)) < 25 or not w.toolTip()]
+    chk("every control has an explanation, none without (%s)" % silent,
+        not silent)
+    options = {o for action in engine.build_parser()._actions
+               for o in action.option_strings}
+    wrong = [t.option for t in helptext.TOPICS.values()
+             if t.option and t.option not in options]
+    chk("every option named in the help exists (%s)" % wrong, not wrong)
+    used = {id(helper.topic(w)) for w in controls}
+    idle = [k for k, t in helptext.TOPICS.items()
+            if id(t) not in used and k != "Skip"]
+    chk("no explanation without a control (%s)" % idle, not idle)
+    chk("the Skip buttons have one", '"Skip"' in
+        Path(gui.__file__).read_text(encoding="utf-8")
+        and line is not None and "Skip" in helptext.TOPICS)
+    same = [w for w in controls if called(w).endswith("'Remove selected'")]
+    chk("two buttons with one caption are told apart", len(same) == 2 and
+        helper.topic(same[0]).title != helper.topic(same[1]).title)
+
+    # F1 on the control that has the focus.
+    win.tabs.setCurrentIndex(2)
+    win.activateWindow()
+    win.paper_combo.setCurrentIndex(win.paper_combo.findData("ANSI_D"))
+    win.paper_combo.setFocus()
+    app.processEvents()
+    QtGui.QCursor.setPos(win.mapToGlobal(QtCore.QPoint(-50, -50)))
+    QtTest.QTest.keyClick(win.paper_combo, QtCore.Qt.Key_F1)
+    said = popup.view.toPlainText()
+    chk("F1 explains the page size, with default, value and option",
+        popup.isVisible() and "Page size" in said and "--paper" in said
+        and "Default" in said and " ".join(
+            win.paper_combo.currentText().split()) in " ".join(said.split()))
+    popup.close()
+    # Shift+F1, then a click: explains the box and does not tick it.
+    before = win.mono_cb.isChecked()
+    helper.ask()
+    QtTest.QTest.mouseClick(win.mono_cb, QtCore.Qt.LeftButton)
+    chk("'What is this?' and a click explains the box and leaves it alone",
+        popup.isVisible() and "Black and white" in popup.view.toPlainText()
+        and win.mono_cb.isChecked() == before and not helper.asking
+        and QtWidgets.QApplication.overrideCursor() is None)
+    popup.close()
+    QtTest.QTest.mouseClick(win.mono_cb, QtCore.Qt.LeftButton, pos=QtCore.QPoint(
+        8, win.mono_cb.height() // 2))
+    chk("the next click works as always", win.mono_cb.isChecked() != before
+        and not popup.isVisible())
+    helper.ask()
+    QtTest.QTest.keyClick(win.mono_cb, QtCore.Qt.Key_Escape)
+    chk("Escape leaves it", not helper.asking)
+    # Right-click, on a box and on a number with a text field inside.
+    for widget, word in ((win.mono_cb, "Black and white"),
+                         (win.margin_spin, "Margin")):
+        spot = QtCore.QPoint(5, 5)
+        app.sendEvent(widget, QtGui.QContextMenuEvent(
+            QtGui.QContextMenuEvent.Mouse, spot, widget.mapToGlobal(spot)))
+        menu = QtWidgets.QApplication.activePopupWidget()
+        entry = [a for a in menu.actions() if a.text() == "What is this?"] \
+            if menu else []
+        if entry:
+            entry[0].trigger()
+            menu.close()
+        chk("right-click on %s offers its explanation" % word,
+            bool(entry) and word in popup.view.toPlainText())
+        popup.close()
+    label = [x for x in win.findChildren(QtWidgets.QLabel)
+             if x.buddy() is win.margin_spin]
+    chk("the name in front of a field works, too",
+        bool(label) and helper.show_for(label[0])
+        and "Margin" in popup.view.toPlainText())
+    win.close()
+    app.processEvents()
 
 
 def _change(widget):
@@ -732,7 +826,10 @@ def run_test() -> int:
     # On a host with no decoder the DWG rows legitimately fail, so assert what
     # this host can actually prove and SKIP the rest, loudly.
     if dwg_backend_available():
-        chk("parallel run converted 8 of 8", statuses.count("ok") == 8)
+        # Three of the samples hold a 3-D solid, regions and a tolerance
+        # frame, which cannot be drawn without AutoCAD.
+        chk("parallel run converted 8 of 8, 3 of them incomplete",
+            statuses.count("ok") == 5 and statuses.count("partial") == 3)
         chk("progress bar completed", w.progress.value() == 8)
         chk("8 PDFs on disk",
             len(list(Path("gui_out2").rglob("*.pdf"))) == 8)
@@ -766,6 +863,7 @@ def run_test() -> int:
     probe = gui.MainWindow()
     check_controls_reach_the_engine(probe)
     probe.deleteLater()
+    check_pop_up_help(app)
     check_memory_and_new_set(app)
     check_skip_and_queue(app)
     check_log_noise_is_filtered()
@@ -786,6 +884,8 @@ if __name__ == "__main__":
     # suite into exit 139 and makes the exit code useless for gating a
     # release.  The verdict is already computed; leave before Qt unwinds.
     _code = run_test()
+    if not _code:
+        clean_up()
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(_code)

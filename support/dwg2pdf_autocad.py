@@ -32,6 +32,7 @@ interpreter against a model of the ``-PLOT`` dialogue.
 # Author Email: naval.antennas@gmail.com
 # Work Phone: (304) 456-2216
 # %%% Revisions
+# %%%% 0.1.1: With dwg2pdf 0.8.0.  Same rules for the sheet as the program itself.
 # %%%% 0.1.0: First version, with dwg2pdf 0.6.0.
 # ============================================================================
 # %% Imports
@@ -42,7 +43,7 @@ from pathlib import Path
 from typing import Sequence
 
 __author__ = "William W. Wallace"
-__revision__ = "0.1.0"
+__revision__ = "0.1.1"
 
 #: Sheets that "DWG To PDF.pc3" offers under these names:
 #: key -> (name, long side, short side, unit).
@@ -64,7 +65,8 @@ MEDIA = {
     "A1": ("ISO A1", 841.0, 594.0, "MM"),
     "A0": ("ISO A0", 1189.0, 841.0, "MM"),
 }
-SAME = {"LETTER": "ANSI_A"}
+#: "DWG To PDF.pc3" has no ANSI F (40 x 28 inch); the next larger sheet does.
+SAME = {"LETTER": "ANSI_A", "ANSI_F": "ARCH_E1"}
 
 LISP = r'''
 (setq d2p:scales '(1.0 2.0 4.0 8.0 10.0 12.0 16.0 20.0 24.0 32.0 48.0 64.0 96.0 100.0 120.0 192.0 240.0 480.0 0.5 0.25))
@@ -79,17 +81,29 @@ LISP = r'''
 (defun d2p:match (long short / best miss rl rs m)
   (foreach p d2p:sheets
     (setq rl (/ long (cadr p)) rs (/ short (caddr p)))
-    (if (and (>= rl 0.88) (<= rl 1.02) (>= rs 0.88) (<= rs 1.02) (<= (abs (- rl rs)) 0.06))
+    (if (and (>= rl 0.86) (<= rl 1.02) (>= rs 0.86) (<= rs 1.02) (<= (abs (- rl rs)) 0.06))
       (progn
         (setq m (+ (abs (- 1.0 rl)) (abs (- 1.0 rs))))
         (if (or (null miss) (< m miss)) (setq best p miss m)))))
   best)
-(defun d2p:sheet (w h model / long short scales p s)
+(defun d2p:grown (long short / best k bk)
+  (foreach p d2p:sheets
+    (setq k (/ long (cadr p)))
+    (if (and (> k 1.02) (<= k 4.0)
+             (<= (abs (- (/ short (* k (caddr p))) 1.0)) 0.001)
+             (or (null bk) (< k bk)))
+      (setq best p bk k)))
+  best)
+(defun d2p:sheet (w h model / long short scales p s g)
   (setq long (* (d2p:unit) (max w h)) short (* (d2p:unit) (min w h)))
   (setq scales (if model (cons 1.0 (cons (float (getvar "DIMSCALE")) d2p:scales)) (list 1.0)))
   (while (and scales (null p))
     (setq s (car scales) scales (cdr scales))
     (if (> s 0.0) (setq p (d2p:match (/ long s) (/ short s)))))
+  (if (and (not model)
+           (or (null p) (> (abs (- (/ long (cadr p)) (/ short (caddr p)))) 0.01))
+           (setq g (d2p:grown long short)))
+    (setq p g))
   p)
 (defun d2p:finish (/ n)
   (setq n 0)

@@ -1,17 +1,18 @@
-# mamba environment for dwg2pdf 0.6 (command line and window), Python 3.12
+# mamba environment for dwg2pdf 0.7 with OCR on a graphics card
+# of AMD, nVidia or Intel; WINDOWS ONLY; Python 3.12
 #
-#   mamba env create -f environment-dwg2pdf-py312.yml
-#   mamba activate dwg2pdf-py312
+#   mamba env create -f env/environment-dwg2pdf-py312-directml.yml
+#   mamba activate dwg2pdf-py312-directml
 #   python dwg2pdf_gui.py
 #
-# Works on Windows and Linux.  Nothing else has to be installed: the DWG
+# Windows only.  Nothing else has to be installed: the DWG
 # decoder and the English OCR data are in vendor/.  AutoCAD, if present, is
 # found by itself and used only as the last resort.
 #
 # Checked on 2026-12-22 with pip's resolver: every package below has a build
-# for Python 3.12 on Windows x64 and Linux x64.
-# The environment itself has not been created on a Windows machine yet.
-name: dwg2pdf-py312
+# for Python 3.12 on Windows x64.
+# Not yet tried on a computer with a graphics card.
+name: dwg2pdf-py312-directml
 channels:
   - conda-forge
 dependencies:
@@ -35,10 +36,8 @@ dependencies:
       - threadpoolctl>=3.5   # keeps libraries from starting extra threads
       # --- OCR for scans and images ----------------------------------------
       - rapidocr>=3
-      # Exactly ONE onnxruntime package may be installed.  For a graphics
-      # card replace the next line:
-      #   AMD or nVidia, Windows:   onnxruntime-directml
-      #   nVidia (CUDA):            onnxruntime-gpu
-      - onnxruntime-gpu
+      # Exactly ONE onnxruntime package may be installed.  Check the card with
+      #   python testing/ocr_speed.py
+      - onnxruntime-directml
       # --- Windows only ---------------------------------------------------
       - pywin32; sys_platform == "win32"   # full AutoCAD over COM

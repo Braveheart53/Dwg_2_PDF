@@ -48,6 +48,9 @@ place, so stopping it at any moment leaves either the old file or the new one.
 # Author Email: naval.antennas@gmail.com
 # Work Phone: (304) 456-2216
 # %%% Revisions
+# %%%% 0.1.2: Says why an existing PDF was made again.  Cancel, Skip and time
+#             limits no longer fall between the pages of one drawing.
+# %%%% 0.1.1: Shares idle cores out for text reading; moved to support/.
 # %%%% 0.1.0: First version, with dwg2pdf 0.6.0.
 # ============================================================================
 # %% Imports
@@ -72,7 +75,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 __author__ = "William W. Wallace"
-__revision__ = "0.1.0"
+__revision__ = "0.1.2"
 
 _LOG = logging.getLogger("dwg2pdf")
 
@@ -82,6 +85,9 @@ SET_ASIDE_FILE = "dwg2pdf_set_aside.txt"
 #: The second try of a drawing that was set aside gets this many times the
 #: normal limit.
 SECOND_TRY_FACTOR = 4.0
+#: Seconds a worker may take to move finished pages before it can be stopped
+#: all the same, for example when a network drive does not answer.
+PLACING_PATIENCE = 30.0
 
 #: A worker holding more memory than this is replaced after its drawing.
 WORKER_MEMORY_MB = 1500
@@ -151,18 +157,29 @@ def _put_in_place(made: Path, target: Path) -> Path:
     raise PermissionError("cannot write %s" % target)
 
 
-def convert_in_private(engine, job: dict) -> dict:
-    """Convert one drawing in a folder of its own, then move the result."""
+def convert_in_private(engine, job: dict,
+                       ask: Optional[Callable[[], bool]] = None) -> dict:
+    """Convert one drawing in a folder of its own, then move the result.
+
+    *ask* is called once before the first page is moved.  From the moment it
+    returns ``True`` the parent leaves this process alone until all pages are
+    in place, so a drawing never ends up with some of its pages only.
+    """
     source, out_dir = Path(job["source"]), Path(job["out_dir"])
-    if job["skip_existing"] and engine._already_done(source, out_dir):
-        return engine._convert_task(
-            job["source"], job["out_dir"], job["engines"], job["spec"],
-            job["timeout"], True, job["settings"])
+    again = None
+    if job["skip_existing"]:
+        again = engine.resume_state(source, out_dir, job["keep_old"])
+        if again == "":
+            return engine._convert_task(
+                job["source"], job["out_dir"], job["engines"], job["spec"],
+                job["timeout"], True, job["settings"], True)
     with tempfile.TemporaryDirectory(prefix="page_") as private:
         row = engine._convert_task(
             job["source"], private, job["engines"], job["spec"],
             job["timeout"], False, job["settings"])
         placed = []
+        if row["outputs"] and ask is not None and not ask():
+            raise InterruptedError("stopped before the pages were moved")
         for made in filter(None, row["outputs"].split(";")):
             target = out_dir / Path(made).name
             got = _put_in_place(Path(made), target)
@@ -172,6 +189,13 @@ def convert_in_private(engine, job: dict) -> dict:
                     % (target.name, got.name))))
             placed.append(str(got))
         row["outputs"] = ";".join(placed)
+        if again and placed:
+            left = [p.name for p in engine.existing_outputs(source, out_dir)
+                    if str(p) not in placed]
+            row["notes"] = "; ".join(filter(None, (
+                row["notes"], "replaces a PDF: " + again,
+                "from an earlier run and not replaced: " + ", ".join(left)
+                if left else "")))
     return row
 
 
@@ -209,6 +233,8 @@ def worker_main() -> int:
         with lock:
             _send(out, message)
 
+    # This file is in support/, the engine one folder up.
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     import dwg2pdf as engine
 
     if os.environ.get("DWG2PDF_PLUGIN"):
@@ -230,14 +256,19 @@ def worker_main() -> int:
     engine.STAGE_HOOK = stage
     engine.HELPER_HOOK = lambda pid: say(("helper", int(pid)))
     say(("ready", os.getpid()))
+
+    def ask() -> bool:
+        say(("placing",))
+        return _receive(inp) == "go"
     while True:
         job = _receive(inp)
         if job is None:
             break
         root.setLevel(int(job["settings"].get("__logging__", {}).get(
             "level", logging.INFO)))
+        os.environ["DWG2PDF_OCR_THREADS"] = str(job.get("ocr_threads", 1))
         try:
-            row = convert_in_private(engine, job)
+            row = convert_in_private(engine, job, ask)
         except BaseException as exc:            # noqa: BLE001
             row = engine.ConversionResult(
                 source=Path(job["source"]), status="failed",
@@ -290,6 +321,8 @@ class Worker:
         self.number = number
         self.inbox = inbox
         self.job: Optional["Job"] = None
+        #: Since when finished pages are being moved into place, else 0.
+        self.placing = 0.0
         self.helpers: set[int] = set()
         self.finished = 0
         self.memory = 0
@@ -305,7 +338,7 @@ class Worker:
             [sys.executable, "-u", str(Path(__file__).resolve()), "--worker"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env=env,
-            cwd=str(Path(__file__).resolve().parent), **options)
+            cwd=str(Path(__file__).resolve().parent.parent), **options)
         self.alive = True
         threading.Thread(target=self._listen, daemon=True,
                          name="dwg2pdf-worker-%d" % number).start()
@@ -324,13 +357,27 @@ class Worker:
 
     def give(self, job: "Job", payload: dict) -> bool:
         """Hand over a drawing.  ``False`` if the worker is no longer there."""
-        self.job = job
+        self.job, self.placing = job, 0.0
         try:
             _send(self.process.stdin, payload)
             return True
         except (OSError, ValueError):
             self.job = None
             return False
+
+    def let_place(self) -> None:
+        """Allow the finished pages to be moved."""
+        try:
+            _send(self.process.stdin, "go")
+            self.placing = time.monotonic()
+        except (OSError, ValueError):
+            pass                                # "gone" will follow
+
+    @property
+    def busy_placing(self) -> bool:
+        """Whether stopping now could leave a drawing with half its pages."""
+        return (self.job is not None and self.placing > 0
+                and time.monotonic() - self.placing < PLACING_PATIENCE)
 
     def stop(self, *, now: bool) -> None:
         """End the process: politely, or at once with all its helpers."""
@@ -503,6 +550,8 @@ class Batch:
         self.workers: list[Worker] = []
         self.number = 0
         self.many: Optional[int] = None
+        #: The run is over; nobody may start to move pages any more.
+        self.ending = False
 
     # -- small helpers -------------------------------------------------
     def _event(self, kind: str, job: Optional[Job] = None, **more) -> None:
@@ -606,7 +655,11 @@ class Batch:
             job.began = job.clock = time.monotonic()
             payload = {**self.payload, "source": job.source,
                        "out_dir": job.out_dir, "engines": job.engines,
-                       "timeout": job.limit}
+                       "timeout": job.limit,
+                       # The last few drawings get the idle cores as well.
+                       "ocr_threads": max(1, (os.cpu_count() or 1) // max(
+                           1, min(many, len(self.workers)
+                                  + len(self.waiting[stage]))))}
             if worker.give(job, payload):
                 self._event("started", job, worker=worker.number,
                             label=here.label, second_try=job.second_try)
@@ -638,8 +691,10 @@ class Batch:
                 job.engine += "+text"
             self._event("stage", job, text=text, fraction=fraction,
                         seconds=time.monotonic() - job.began)
+        elif kind == "placing" and worker.alive and not self.ending:
+            worker.let_place()
         elif kind == "done" and job is not None and worker.alive:
-            worker.job = None
+            worker.job, worker.placing = None, 0.0
             worker.finished += 1
             worker.memory = message[2]
             job.engine = ""
@@ -675,6 +730,8 @@ class Batch:
             worker = next((w for w in self.workers if w.job is not None
                            and w.job.source == source), None)
             if worker is not None:
+                if worker.busy_placing:         # done in a moment
+                    continue
                 job = worker.job
                 self._replace(worker, now=True)
                 self._interrupted(job, stage, "skipped by the operator",
@@ -701,7 +758,7 @@ class Batch:
         for worker in list(self.workers):
             job = worker.job
             reason = self._limit_reached(job) if job is not None else None
-            if reason:
+            if reason and not worker.busy_placing:
                 job.engine = job.engine.replace("+text", "")
                 self._replace(worker, now=True)
                 self._interrupted(job, stage, reason, by_user=False)
@@ -766,12 +823,25 @@ class Batch:
                           sum(map(len, self.waiting)))
             complete = True
         finally:
+            # No further drawing may start to move pages; those that have
+            # started may finish.
+            self.ending = True
+            while any(w.alive and w.busy_placing for w in self.workers):
+                try:
+                    self._hear(*self.inbox.get(timeout=0.1), 0)
+                except queue.Empty:
+                    pass
             for worker in list(self.workers):
                 worker.stop(now=not complete)
             self.workers.clear()
             for job, reason in self.aside.values():
                 if job.index not in self.rows:
                     self._finish(job, self._aside_row(job, reason))
+            # Incomplete pages that were waiting for AutoCAD are on disk.
+            for job in [j for line in self.waiting for j in line]:
+                if job.best is not None and job.index not in self.rows:
+                    self._finish(job, self._aside_row(
+                        job, "cancelled before the next engine could try"))
         return self.rows
 
 
